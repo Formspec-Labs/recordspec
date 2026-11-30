@@ -135,7 +135,8 @@ impl ReceiptBinding {
     }
 }
 
-struct CheckedAct {
+struct CheckedAct<'a> {
+    original_signature: Option<&'a [u8]>,
     verified: bool,
     signer_id: Option<String>,
     intent: Option<String>,
@@ -215,6 +216,7 @@ pub(crate) fn check_signing_evidence(
             event.canonical_event_hash,
             CheckedAct {
                 verified,
+                original_signature: provided.map(|act| act.cose_sign1.as_slice()),
                 signer_id: item.signer_identity.clone(),
                 intent: item.intent.clone(),
                 key_id: item.key_id.clone(),
@@ -596,7 +598,7 @@ fn check_receipts(
     export: &DomainExport<'_>,
     evidence: &OfflineSigningEvidence,
     events_by_act: &BTreeMap<String, Vec<[u8; 32]>>,
-    acts: &BTreeMap<[u8; 32], CheckedAct>,
+    acts: &BTreeMap<[u8; 32], CheckedAct<'_>>,
     checks: &mut SigningChecks,
 ) -> BTreeMap<[u8; 32], Vec<u8>> {
     let substrate_keys = export
@@ -734,7 +736,14 @@ fn check_receipts(
 }
 
 type CertificateEvidenceByEvent = BTreeMap<usize, Vec<CertificateSigningEvent>>;
-type UserAttestations = BTreeMap<Vec<u8>, (Vec<u8>, String, String)>;
+struct CorroboratingAttestation {
+    target: Vec<u8>,
+    signer: String,
+    intent: String,
+    formspec_signature: Option<Vec<u8>>,
+}
+
+type UserAttestations = BTreeMap<Vec<u8>, CorroboratingAttestation>;
 
 fn certificate_signing_events(
     export: &DomainExport<'_>,
@@ -768,12 +777,16 @@ fn certificate_signing_events(
         let details =
             map_lookup_map(extensions, &event.event_type).map_err(|error| error.to_string())?;
         if event.event_type == USER_ATTESTATION {
-            let details = (
-                map_lookup_bytes(details, "attested_event_hash")
+            let details = CorroboratingAttestation {
+                target: map_lookup_bytes(details, "attested_event_hash")
                     .map_err(|error| error.to_string())?,
-                map_lookup_text(details, "attestor").map_err(|error| error.to_string())?,
-                map_lookup_text(details, "signing_intent").map_err(|error| error.to_string())?,
-            );
+                signer: map_lookup_text(details, "attestor").map_err(|error| error.to_string())?,
+                intent: map_lookup_text(details, "signing_intent")
+                    .map_err(|error| error.to_string())?,
+                formspec_signature: map_lookup_map(details, "extensions")
+                    .ok()
+                    .and_then(|extensions| map_lookup_bytes(extensions, "signatureValue").ok()),
+            };
             attestations.insert(event.canonical_event_hash.to_vec(), details);
         } else {
             certificates.insert(index, read_certificate_rows(details)?);
@@ -855,7 +868,7 @@ fn read_certificate_rows(
 
 fn check_certificate_signing_event(
     row: &CertificateSigningEvent,
-    acts: &BTreeMap<[u8; 32], CheckedAct>,
+    acts: &BTreeMap<[u8; 32], CheckedAct<'_>>,
     receipts: &BTreeMap<[u8; 32], Vec<u8>>,
     attestations: &UserAttestations,
     failures: &mut Vec<VerificationFinding>,
@@ -867,13 +880,20 @@ fn check_certificate_signing_event(
         return false;
     };
     if let Some(reference) = &row.user_attestation_ref {
-        let matches = attestations
-            .get(reference)
-            .is_some_and(|(target, signer, intent)| {
-                target == &row.hash
-                    && act.signer_id.as_ref() == Some(signer)
-                    && act.intent.as_ref() == Some(intent)
-            });
+        let matches = attestations.get(reference).is_some_and(|attestation| {
+            attestation.target == row.hash
+                && act.signer_id.as_ref() == Some(&attestation.signer)
+                && act.intent.as_ref() == Some(&attestation.intent)
+                && attestation
+                    .formspec_signature
+                    .as_deref()
+                    .is_some_and(|signature| {
+                        !signature.is_empty()
+                            && act
+                                .original_signature
+                                .is_none_or(|original| original == signature)
+                    })
+        });
         if !matches {
             refuse(
                 failures,
@@ -900,4 +920,62 @@ fn check_certificate_signing_event(
     }
     let receipt_required = row.receipt.is_some() || act.receipt.is_required();
     act.verified && (!receipt_required || receipts.contains_key(&hash))
+}
+
+#[cfg(test)]
+mod corroboration_tests {
+    use super::*;
+
+    #[test]
+    fn referenced_attestation_must_carry_the_selected_original_signature() {
+        let hash = [1; 32];
+        let reference = vec![2; 32];
+        let original = b"original detached COSE";
+        let acts = BTreeMap::from([(
+            hash,
+            CheckedAct {
+                verified: true,
+                original_signature: Some(original),
+                signer_id: Some("applicant".into()),
+                intent: Some("urn:test:agree".into()),
+                key_id: None,
+                receipt: ReceiptBinding::default(),
+            },
+        )]);
+        let row = CertificateSigningEvent {
+            hash: hash.to_vec(),
+            receipt: None,
+            user_attestation_ref: Some(reference.clone()),
+        };
+        for (signature, expected) in [
+            (Some(original.to_vec()), true),
+            (Some(b"different COSE".to_vec()), false),
+            (None, false),
+        ] {
+            let attestations = BTreeMap::from([(
+                reference.clone(),
+                CorroboratingAttestation {
+                    target: hash.to_vec(),
+                    signer: "applicant".into(),
+                    intent: "urn:test:agree".into(),
+                    formspec_signature: signature,
+                },
+            )]);
+            let mut findings = Vec::new();
+            assert_eq!(
+                check_certificate_signing_event(
+                    &row,
+                    &acts,
+                    &BTreeMap::new(),
+                    &attestations,
+                    &mut findings
+                ),
+                expected
+            );
+            assert_eq!(
+                findings.first().map(|finding| finding.code.as_str()),
+                (!expected).then_some("certificate_user_attestation_mismatch")
+            );
+        }
+    }
 }
