@@ -499,11 +499,9 @@ pub(crate) fn validate_compute_context(body: &SubstrateAppendBody) -> Result<(),
 
 /// Validates the structural shape of a `clientAttestation` when present.
 ///
-/// The semantic accept/reject decision is metadata-driven and lives inside
-/// the append coordinator: it consults `AdmittedEvent.direct_submit` after
-/// admission classifies the event family. This handler-side check only
-/// catches malformed shapes that admission would never see (empty `kid`,
-/// empty `cose_sign1`).
+/// The append coordinator refuses a structurally valid attestation until a
+/// direct-client verifier is available. This check catches an empty `kid` or
+/// `cose_sign1` before admission.
 pub(crate) fn validate_client_attestation_shape(
     body: &SubstrateAppendBody,
 ) -> Result<(), StackError> {

@@ -42,10 +42,7 @@ pub struct AppendCommand {
     pub expected_tree_size: Option<u64>,
     pub payload: serde_json::Value,
     /// Optional COSE_Sign1 attestation supplied by a direct-client submission.
-    /// The coordinator rejects this when the admitted event family is
-    /// `DirectSubmitPolicy::ServiceOnly` (current production posture pending
-    /// TWREF-0103); ADR-0103 lands the verifier that turns
-    /// `AuthorizedClientAllowed` into accepted material.
+    /// The coordinator rejects it until TWREF-0103 supplies a direct-client verifier.
     pub client_attestation: Option<ClientAttestation>,
 }
 
@@ -176,19 +173,17 @@ impl<'a> AppendCoordinator<'a> {
             )));
         }
 
-        // Direct-submit policy is metadata-driven (TODO acceptance line 294):
-        // reject a `clientAttestation`-bearing submission when admitted
-        // metadata says the event family is service-submitted only. ADR-0103
-        // / TWREF-0103 lands the verifier that turns AuthorizedClientAllowed
-        // into accepted material.
-        if matches!(admitted.direct_submit, DirectSubmitPolicy::ServiceOnly)
-            && command.client_attestation.is_some()
-        {
-            return Err(StackError::bad_request(format!(
-                "clientAttestation rejected: event family `{}` is service-submitted only \
-                 (DirectSubmitPolicy::ServiceOnly; pending TWREF-0103 verifier)",
-                admitted.event_family
-            )));
+        if command.client_attestation.is_some() {
+            return Err(match admitted.direct_submit {
+                DirectSubmitPolicy::ServiceOnly => StackError::bad_request(format!(
+                    "clientAttestation rejected: event family `{}` is service-submitted only \
+                     (DirectSubmitPolicy::ServiceOnly; pending TWREF-0103 verifier)",
+                    admitted.event_family
+                )),
+                DirectSubmitPolicy::AuthorizedClientAllowed => StackError::bad_request(
+                    "clientAttestation rejected: direct-client verification is unavailable (pending TWREF-0103)",
+                ),
+            });
         }
 
         let content =

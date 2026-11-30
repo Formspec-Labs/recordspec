@@ -1176,6 +1176,72 @@ mod tests {
         );
     }
 
+    struct ReservedClientAdmission(Arc<dyn EventAdmissionPolicy<Error = StackError>>);
+
+    #[async_trait]
+    impl EventAdmissionPolicy for ReservedClientAdmission {
+        type Error = StackError;
+
+        async fn admit(
+            &self,
+            event: &AdmissionEvent<'_>,
+        ) -> Result<trellis_server_ports::AdmittedEvent, Self::Error> {
+            let mut admitted = self.0.admit(event).await?;
+            admitted.direct_submit = trellis_server_ports::DirectSubmitPolicy::AuthorizedClientAllowed;
+            Ok(admitted)
+        }
+    }
+
+    #[tokio::test]
+    async fn reserved_client_attestation_policy_refuses_without_a_verifier() {
+        let state = test_state_scoped_production_like().with_admission_policy(Arc::new(
+            ReservedClientAdmission(test_adapters::admission_policy()),
+        ));
+        let app = router(state.clone()).expect("router");
+        let token = test_trellis_token(vec!["case_123".to_owned()]);
+        let path = "/v1/scopes/case_123/events";
+        let mut body: SubstrateAppendBody =
+            serde_json::from_slice(&append_body("reserved-direct-client")).unwrap();
+        body.client_attestation = Some(ClientAttestation {
+            kid: "fixture-client-key".into(),
+            cose_sign1: "00".into(),
+        });
+
+        let refused = app
+            .clone()
+            .oneshot(post_request_bearer(
+                path,
+                serde_json::to_vec(&body).unwrap(),
+                &token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_REQUEST);
+        let refusal = to_bytes(refused.into_body(), 64 * 1024).await.unwrap();
+        assert!(String::from_utf8_lossy(&refusal).contains("direct-client verification is unavailable"));
+        assert!(
+            state
+                .repository
+                .list_scope(b"case_123")
+                .await
+                .unwrap()
+                .is_empty()
+        );
+
+        let ordinary = app
+            .oneshot(post_request_bearer(
+                path,
+                append_body("reserved-family-service-control"),
+                &token,
+            ))
+            .await
+            .unwrap();
+        assert_eq!(ordinary.status(), StatusCode::CREATED);
+        let stored = state.repository.list_scope(b"case_123").await.unwrap();
+        assert_eq!(stored.len(), 1);
+        assert_eq!(stored[0].sequence(), 0);
+    }
+
     #[tokio::test]
     async fn given_production_like_server_when_client_attestation_has_empty_kid_then_bad_request() {
         let token = test_trellis_token(vec!["case_123".to_string()]);
