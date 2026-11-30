@@ -64,6 +64,14 @@ impl ExportProfile for WosExportProfile {
         )
     }
 
+    fn case_pin_export(
+        &self,
+        scope: &[u8],
+        events: &[trellis_types::StoredEvent],
+    ) -> Result<Option<trellis_types::CasePinExport>, StackError> {
+        export_profile::derive_case_pin_export(scope, events)
+    }
+
     fn signing_facts(
         &self,
         events: &[StoredEvent],

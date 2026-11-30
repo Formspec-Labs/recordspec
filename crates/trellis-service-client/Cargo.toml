@@ -28,6 +28,7 @@ utoipa = "6"
 wos-events = { path = "../../../work-spec/crates/wos-events" }
 
 [dev-dependencies]
+http = "1"
 # The tests name ledgers under fixture scopes.
 stack-common-scope = { path = "../../../stack-common/crates/stack-common-scope", features = ["composition-root"] }
 stack-common-typeid = { path = "../../../stack-common/crates/stack-common-typeid", features = ["testing"] }

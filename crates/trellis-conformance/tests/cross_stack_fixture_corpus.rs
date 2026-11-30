@@ -141,7 +141,7 @@ fn given_skeleton_bundle_when_no_bytes_then_consumer_skips_artifact_verify() {
 }
 
 #[tokio::test]
-async fn given_shared_cross_stack_bundle_when_replaying_adr0073_vectors_then_trellis_admission_passes() {
+async fn given_shared_signature_bundles_when_replaying_then_trellis_admission_passes() {
     use trellis_admission_wos::WosEventAdmissionPolicy;
     use trellis_server_ports::{AdmissionEvent, EventAdmissionPolicy};
     use trellis_types::ArtifactType;
@@ -149,16 +149,22 @@ async fn given_shared_cross_stack_bundle_when_replaying_adr0073_vectors_then_tre
     let bundles = discover_bundles(cross_stack_root()).expect("discover cross-stack bundles");
     let admission = WosEventAdmissionPolicy::new();
 
-    // 1. Workflow-initiated attach vector from shared bundle 002 ("wos-governed-verified")
-    let b002 = bundles.iter().find(|b| b.id == "002").expect("bundle 002 must exist");
+    // 1. Signature affirmation from shared bundle 002 ("wos-governed-verified")
+    let b002 = bundles
+        .iter()
+        .find(|b| b.id == "002")
+        .expect("bundle 002 must exist");
     assert!(bundle_is_byte_populated(b002));
     let b002_events_bytes = std::fs::read(b002.dir.join("trellis-events.cbor"))
         .expect("bundle 002 trellis-events.cbor");
-    let b002_bundle: serde_json::Value = ciborium::from_reader(&b002_events_bytes[..])
-        .expect("parse bundle 002 trellis events");
+    let b002_bundle: serde_json::Value =
+        ciborium::from_reader(&b002_events_bytes[..]).expect("parse bundle 002 trellis events");
     assert_eq!(b002_bundle["$trellisEventsBundle"], "1.0");
     let b002_events = b002_bundle["events"].as_array().expect("bundle 002 events");
-    assert!(!b002_events.is_empty(), "bundle 002 must have trellis events");
+    assert!(
+        !b002_events.is_empty(),
+        "bundle 002 must have trellis events"
+    );
 
     for ev in b002_events {
         let event_kind = ev["eventKind"].as_str().expect("eventKind present");
@@ -169,7 +175,8 @@ async fn given_shared_cross_stack_bundle_when_replaying_adr0073_vectors_then_tre
             "recordKind": "signatureAffirmation",
             "event": event_kind,
             "data": ev["data"]
-        })).unwrap();
+        }))
+        .unwrap();
 
         let admitted = admission
             .admit(&AdmissionEvent {
@@ -178,7 +185,7 @@ async fn given_shared_cross_stack_bundle_when_replaying_adr0073_vectors_then_tre
                 payload: &payload,
             })
             .await
-            .expect("workflow-attach event in shared bundle 002 must admit");
+            .expect("signature affirmation in shared bundle 002 must admit");
 
         assert_eq!(admitted.event_type, event_kind);
         assert_eq!(admitted.event_family.as_str(), "wos.kernel");
@@ -187,21 +194,28 @@ async fn given_shared_cross_stack_bundle_when_replaying_adr0073_vectors_then_tre
 
     // Verify bundle 002 cross-layer invariants declared in manifest
     assert_eq!(
-        b002.manifest.cross_layer_byte_equality.formspec_signed_payload_digest_equals_wos,
+        b002.manifest
+            .cross_layer_byte_equality
+            .formspec_signed_payload_digest_equals_wos,
         Some(true)
     );
     assert_eq!(
-        b002.manifest.cross_layer_byte_equality.verification_receipt_bytes_identical,
+        b002.manifest
+            .cross_layer_byte_equality
+            .verification_receipt_bytes_identical,
         Some(true)
     );
 
-    // 2. Public-intake refusal vector from shared bundle 003 ("unsupported-method-rejected")
-    let b003 = bundles.iter().find(|b| b.id == "003").expect("bundle 003 must exist");
+    // 2. Signature refusal from shared bundle 003 ("unsupported-method-rejected")
+    let b003 = bundles
+        .iter()
+        .find(|b| b.id == "003")
+        .expect("bundle 003 must exist");
     assert!(bundle_is_byte_populated(b003));
     let b003_events_bytes = std::fs::read(b003.dir.join("trellis-events.cbor"))
         .expect("bundle 003 trellis-events.cbor");
-    let b003_bundle: serde_json::Value = ciborium::from_reader(&b003_events_bytes[..])
-        .expect("parse bundle 003");
+    let b003_bundle: serde_json::Value =
+        ciborium::from_reader(&b003_events_bytes[..]).expect("parse bundle 003");
     let b003_events = b003_bundle["events"].as_array().expect("bundle 003 events");
 
     for ev in b003_events {
@@ -214,7 +228,8 @@ async fn given_shared_cross_stack_bundle_when_replaying_adr0073_vectors_then_tre
             "recordKind": "signatureAdmissionFailed",
             "event": event_kind,
             "data": ev["data"]
-        })).unwrap();
+        }))
+        .unwrap();
 
         let admitted = admission
             .admit(&AdmissionEvent {
@@ -229,19 +244,23 @@ async fn given_shared_cross_stack_bundle_when_replaying_adr0073_vectors_then_tre
         assert_eq!(admitted.event_family.as_str(), "wos.kernel");
     }
 
-    // 3. Deferred-intake vector from shared bundle 006 ("deferred-pending-helper")
-    let b006 = bundles.iter().find(|b| b.id == "006").expect("bundle 006 must exist");
+    // 3. Deferred signature verification from shared bundle 006 ("deferred-pending-helper")
+    let b006 = bundles
+        .iter()
+        .find(|b| b.id == "006")
+        .expect("bundle 006 must exist");
     assert!(bundle_is_byte_populated(b006));
     let b006_events_bytes = std::fs::read(b006.dir.join("trellis-events.cbor"))
         .expect("bundle 006 trellis-events.cbor");
-    let b006_bundle: serde_json::Value = ciborium::from_reader(&b006_events_bytes[..])
-        .expect("parse bundle 006");
+    let b006_bundle: serde_json::Value =
+        ciborium::from_reader(&b006_events_bytes[..]).expect("parse bundle 006");
     let b006_events = b006_bundle["events"].as_array().expect("bundle 006 events");
     assert!(!b006_events.is_empty());
 }
 
 #[tokio::test]
-async fn given_adr0073_append_vectors_when_replaying_then_workflow_attach_and_public_intake_succeed() {
+async fn given_adr0073_append_vectors_when_replaying_then_workflow_attach_and_public_intake_succeed()
+ {
     use trellis_admission_wos::WosEventAdmissionPolicy;
     use trellis_server_ports::{AdmissionEvent, EventAdmissionPolicy};
     use trellis_types::ArtifactType;
@@ -251,9 +270,14 @@ async fn given_adr0073_append_vectors_when_replaying_then_workflow_attach_and_pu
 
     // Replay 020: workflow-initiated attach
     let dir_020 = fixtures_root.join("020-wos-intake-accepted-workflow-attach");
-    let record_020_bytes = std::fs::read(dir_020.join("input-wos-record.dcbor")).expect("020 record");
-    let record_020: serde_json::Value = ciborium::from_reader(&record_020_bytes[..]).expect("020 cbor");
-    assert_eq!(record_020["data"]["caseDisposition"], "attachToExistingCase");
+    let record_020_bytes =
+        std::fs::read(dir_020.join("input-wos-record.dcbor")).expect("020 record");
+    let record_020: serde_json::Value =
+        ciborium::from_reader(&record_020_bytes[..]).expect("020 cbor");
+    assert_eq!(
+        record_020["data"]["caseDisposition"],
+        "attachToExistingCase"
+    );
     assert_eq!(record_020["event"], "wos.kernel.intake_accepted");
     let payload_020 = serde_json::to_vec(&serde_json::json!({
         "id": record_020["id"],
@@ -262,7 +286,8 @@ async fn given_adr0073_append_vectors_when_replaying_then_workflow_attach_and_pu
         "recordKind": "intakeAccepted",
         "event": "wos.kernel.intake_accepted",
         "data": record_020["data"],
-    })).unwrap();
+    }))
+    .unwrap();
     let admitted_020 = admission
         .admit(&AdmissionEvent {
             scope: b"case-workflow-attach",
@@ -276,8 +301,10 @@ async fn given_adr0073_append_vectors_when_replaying_then_workflow_attach_and_pu
 
     // Replay 021: public intake create
     let dir_021 = fixtures_root.join("021-wos-intake-accepted-public-create");
-    let record_021_bytes = std::fs::read(dir_021.join("input-wos-record.dcbor")).expect("021 record");
-    let record_021: serde_json::Value = ciborium::from_reader(&record_021_bytes[..]).expect("021 cbor");
+    let record_021_bytes =
+        std::fs::read(dir_021.join("input-wos-record.dcbor")).expect("021 record");
+    let record_021: serde_json::Value =
+        ciborium::from_reader(&record_021_bytes[..]).expect("021 cbor");
     assert_eq!(record_021["data"]["caseDisposition"], "createGovernedCase");
     assert_eq!(record_021["event"], "wos.kernel.intake_accepted");
     let payload_021 = serde_json::to_vec(&serde_json::json!({
@@ -287,7 +314,8 @@ async fn given_adr0073_append_vectors_when_replaying_then_workflow_attach_and_pu
         "recordKind": "intakeAccepted",
         "event": "wos.kernel.intake_accepted",
         "data": record_021["data"],
-    })).unwrap();
+    }))
+    .unwrap();
     let admitted_021 = admission
         .admit(&AdmissionEvent {
             scope: b"case-public-create",
@@ -300,8 +328,10 @@ async fn given_adr0073_append_vectors_when_replaying_then_workflow_attach_and_pu
 
     // Replay 022: public intake case created
     let dir_022 = fixtures_root.join("022-wos-case-created-public-intake");
-    let record_022_bytes = std::fs::read(dir_022.join("input-wos-record.dcbor")).expect("022 record");
-    let record_022: serde_json::Value = ciborium::from_reader(&record_022_bytes[..]).expect("022 cbor");
+    let record_022_bytes =
+        std::fs::read(dir_022.join("input-wos-record.dcbor")).expect("022 record");
+    let record_022: serde_json::Value =
+        ciborium::from_reader(&record_022_bytes[..]).expect("022 cbor");
     assert_eq!(record_022["event"], "wos.kernel.case_created");
     let payload_022 = serde_json::to_vec(&serde_json::json!({
         "id": record_022["id"],
@@ -310,7 +340,8 @@ async fn given_adr0073_append_vectors_when_replaying_then_workflow_attach_and_pu
         "recordKind": "caseCreated",
         "event": "wos.kernel.case_created",
         "data": record_022["data"],
-    })).unwrap();
+    }))
+    .unwrap();
     let admitted_022 = admission
         .admit(&AdmissionEvent {
             scope: b"case-public-create",
@@ -321,5 +352,3 @@ async fn given_adr0073_append_vectors_when_replaying_then_workflow_attach_and_pu
         .expect("022 case-created must admit");
     assert_eq!(admitted_022.event_type, "wos.kernel.case_created");
 }
-
-

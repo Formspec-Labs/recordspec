@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import json
+import re
 import zipfile
 from collections import defaultdict
 from collections.abc import Mapping
@@ -4542,6 +4543,36 @@ def _verify_interop_sidecars(
     return outcomes, None
 
 
+CASE_PINS_EXPORT_EXTENSION = "trellis.export.case-pins.v1"
+
+
+def _verify_case_semantics(
+    manifest: dict, archive: dict[str, bytes], failures: list[VerificationFailure]
+) -> set[str]:
+    """Check the signed paths and digests before admitting semantics members."""
+    extensions = manifest.get("extensions") or {}
+    if CASE_PINS_EXPORT_EXTENSION not in extensions:
+        return set()
+    extension = extensions[CASE_PINS_EXPORT_EXTENSION]
+    bindings = extension.get("semantics") if isinstance(extension, dict) else None
+    if not isinstance(bindings, dict) or not bindings:
+        failures.append(VerificationFailure("historical_semantics_invalid", CASE_PINS_EXPORT_EXTENSION))
+        return set()
+    bound = set()
+    for path, digest in bindings.items():
+        if (not isinstance(path, str)
+                or re.fullmatch(r"semantics/(formspec|wos|trellis)@[a-zA-Z0-9._%-]+/replay[.]md", path) is None
+                or not isinstance(digest, bytes) or len(digest) != 32):
+            failures.append(VerificationFailure("historical_semantics_invalid", CASE_PINS_EXPORT_EXTENSION))
+            continue
+        bound.add(path)
+        if path not in archive:
+            failures.append(VerificationFailure("historical_semantics_missing", path))
+        elif _sha256(archive[path]) != digest:
+            failures.append(VerificationFailure("historical_semantics_digest_mismatch", path))
+    return bound
+
+
 def _build_bound_member_set(
     manifest_map: dict,
     parsed_bindings: list["RegistryBindingInfo"],
@@ -5222,6 +5253,7 @@ def verify_export_zip(
     bound_members = _build_bound_member_set(
         manifest_map, parsed_bindings, events, payload_blobs, archive
     )
+    bound_members.update(_verify_case_semantics(manifest_map, archive, report.event_failures))
     for member_path in archive.keys():
         if member_path not in bound_members:
             report.event_failures.append(

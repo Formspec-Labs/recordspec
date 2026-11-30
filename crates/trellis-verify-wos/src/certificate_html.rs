@@ -12,6 +12,7 @@ use integrity_verify::trellis::{
 pub struct CertificateHtml {
     pub bytes: Vec<u8>,
     pub operator_authority: CertificateAttestationAuthorityStatus,
+    pub proof_report: crate::ProofVerificationReport,
 }
 
 /// Verifies the archive and extracts the exact bound HTML for one certificate.
@@ -26,13 +27,25 @@ pub fn certificate_html_from_export(
     certificate_id: &str,
     authorities: Option<&CertificateAuthorityRegistry>,
 ) -> Result<CertificateHtml, String> {
+    certificate_html_from_export_with_evidence(zip, certificate_id, authorities, None)
+}
+
+/// Extracts exact retained HTML and independently verifies the supplied signing evidence.
+///
+/// # Errors
+/// Refuses the same archive, certificate, and presentation failures as
+/// [`certificate_html_from_export`]. See the returned proof report for evidence findings.
+pub fn certificate_html_from_export_with_evidence(
+    zip: &[u8],
+    certificate_id: &str,
+    authorities: Option<&CertificateAuthorityRegistry>,
+    signing_evidence: Option<&crate::OfflineSigningEvidence>,
+) -> Result<CertificateHtml, String> {
     if zip.len() > 16 * 1024 * 1024 || certificate_id.is_empty() || certificate_id.len() > 1024 {
         return Err("certificate extraction input exceeds bounds".into());
     }
-    let report = match authorities {
-        Some(registry) => crate::verify_export_zip_with_certificate_authorities(zip, registry),
-        None => crate::verify_export_zip(zip),
-    };
+    let (report, proof_report) =
+        crate::proof_output::verify_export_with_reports(zip, authorities, signing_evidence);
     if !report.trellis.structure_verified
         || !report.trellis.integrity_verified
         || report
@@ -146,5 +159,6 @@ pub fn certificate_html_from_export(
     Ok(CertificateHtml {
         bytes: bytes.to_vec(),
         operator_authority: outcomes[0].attestation_authority,
+        proof_report,
     })
 }

@@ -16,8 +16,8 @@ async fn source_diagnostics_connect_and_request_failures_preserve_errors_and_cou
         .await
         .unwrap_err();
     assert_eq!(
-        error.title(),
-        "trellis Source-content append transport failed"
+        TrellisAppendFailureKind::from_stack_error(&error),
+        TrellisAppendFailureKind::Unavailable
     );
     assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -69,24 +69,22 @@ async fn source_diagnostics_non2xx_and_invalid2xx_consume_one_response_and_prese
         .append_event(sourced())
         .await
         .unwrap_err();
-    assert!(
-        error
-            .title()
-            .starts_with("trellis append response is invalid:")
+    assert_eq!(
+        TrellisAppendFailureKind::from_stack_error(&error),
+        TrellisAppendFailureKind::MalformedResponse
     );
     assert_eq!(requests.load(Ordering::SeqCst), 1);
 }
 #[tokio::test]
-async fn source_diagnostics_receipt_validation_returns_the_existing_refusal() {
+async fn source_diagnostics_receipt_validation_classifies_an_invalid_acknowledgment() {
     let body = r#"{"eventId":"synthetic-event","sequence":0,"canonicalEventHash":"sha256:abc","checkpointRef":"trellis://other_scope/checkpoints/synthetic"}"#;
-    let expected = serde_json::from_str::<SubstrateAppendResult>(body)
-        .unwrap()
-        .validate_for_event_append(&crate::test_ledger("case_123"))
-        .unwrap_err();
     let endpoint = test_server(move |_| response("application/json", body));
     let error = client(endpoint, tokens(usize::MAX))
         .append_event(sourced())
         .await
         .unwrap_err();
-    assert_eq!(error.title(), expected.title());
+    assert_eq!(
+        TrellisAppendFailureKind::from_stack_error(&error),
+        TrellisAppendFailureKind::MalformedResponse
+    );
 }

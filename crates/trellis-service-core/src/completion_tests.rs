@@ -312,6 +312,15 @@ async fn completion_manual_exports_exact_html_and_retries_without_signing() {
         extracted.operator_authority,
         CertificateAttestationAuthorityStatus::Unchecked
     );
+    assert_eq!(
+        extracted.proof_report,
+        trellis_verify_wos::verify_export_zip_proof_report(&zip, None)
+    );
+    assert!(!extracted.proof_report.is_passing());
+    assert!(extracted.proof_report.findings.iter().any(|finding| {
+        finding.code == "certificate_operator_trust_unchecked"
+            && finding.target_ref.as_deref() == Some(request.certificate_id.as_str())
+    }));
     assert!(
         trellis_verify_wos::certificate_html_from_export(&zip, "urn:test:missing", None).is_err()
     );
@@ -354,6 +363,13 @@ async fn completion_manual_exports_exact_html_and_retries_without_signing() {
         extracted.operator_authority,
         CertificateAttestationAuthorityStatus::Verified
     );
+    assert_eq!(
+        extracted.proof_report,
+        trellis_verify_wos::verify_export_zip_proof_report(&zip, Some(&registry))
+    );
+    assert!(!extracted.proof_report.findings.iter().any(|finding| {
+        finding.code == "certificate_operator_trust_unchecked"
+    }));
     registry.get_mut("urn:test:operator").unwrap().public_key = [0; 32];
     let refused =
         trellis_verify_wos::verify_export_zip_with_certificate_authorities(&zip, &registry);

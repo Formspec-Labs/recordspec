@@ -117,6 +117,63 @@ pub const FORMSPEC_APPEND_EVENT_TYPE_LITERAL: &str = "substrate.append.response_
 pub const FORMSPEC_RESPONSE_ACTION_SESSION_OP_BATCH_EVENT_TYPE_LITERAL: &str =
     "substrate.append.response_action_session_op_batch";
 
+const MALFORMED_RESPONSE_CODE: &str = "INFRA-5021";
+const REQUEST_TIMEOUT_CODE: &str = "INFRA-5041";
+
+/// The failure a caller observed at the Trellis append boundary.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum TrellisAppendFailureKind {
+    Timeout,
+    MalformedResponse,
+    Unavailable,
+    Refused,
+}
+
+impl TrellisAppendFailureKind {
+    /// Classifies an append or reconciliation error without reading its message.
+    ///
+    /// Timeout, unavailability, and a malformed acknowledgment can occur after
+    /// the ledger committed the request. Use reconciliation to establish the outcome.
+    #[must_use]
+    pub fn from_stack_error(error: &StackError) -> Self {
+        match (error.code().as_str(), error.status().as_u16()) {
+            (MALFORMED_RESPONSE_CODE, 502) => Self::MalformedResponse,
+            (_, 408 | 504) => Self::Timeout,
+            (_, 429 | 500..=599) => Self::Unavailable,
+            _ => Self::Refused,
+        }
+    }
+}
+
+fn append_timeout() -> StackError {
+    StackError::new(
+        stack_common_error::ErrorCode::new(REQUEST_TIMEOUT_CODE).expect("valid timeout code"),
+        reqwest::StatusCode::GATEWAY_TIMEOUT,
+        "Trellis append deadline exceeded",
+    )
+}
+
+fn malformed_append_response() -> StackError {
+    StackError::new(
+        stack_common_error::ErrorCode::new(MALFORMED_RESPONSE_CODE).expect("valid response code"),
+        reqwest::StatusCode::BAD_GATEWAY,
+        "Trellis append response is invalid",
+    )
+}
+
+fn append_io_error(error: reqwest::Error) -> StackError {
+    if error.is_timeout() {
+        append_timeout()
+    } else if error.is_decode() {
+        malformed_append_response()
+    } else if error.is_builder() {
+        StackError::bad_request("Trellis append request is invalid")
+    } else {
+        StackError::unavailable("Trellis append transport unavailable")
+    }
+}
+
 /// Maximum provider body bytes inspected for a closed diagnostic code.
 /// No provider title, detail, context, or raw body enters the returned error.
 const HTTP_ERROR_DIAGNOSTIC_BYTES: usize = 8 * 1024;
@@ -893,9 +950,7 @@ impl TrellisServiceClient {
             .await?
             .send()
             .await
-            .map_err(|error| {
-                StackError::unavailable(format!("trellis attachment append failed: {error}"))
-            })?;
+            .map_err(append_io_error)?;
         Self::append_response(response, scope).await
     }
 
@@ -926,7 +981,7 @@ impl TrellisServiceClient {
             .await?
             .send()
             .await
-            .map_err(|_| StackError::unavailable("trellis completion request failed"))?;
+            .map_err(append_io_error)?;
         Self::append_response(response, scope).await
     }
 
@@ -954,14 +1009,16 @@ impl TrellisServiceClient {
             .await
             .map_err(|error| {
                 source_diagnostics::mark(selected, Stage::Decode, Outcome::Refused);
-                StackError::unavailable(format!("trellis append response is invalid: {error}"))
+                append_io_error(error)
             })?;
         source_diagnostics::mark(selected, Stage::Decode, Outcome::ReturnedOk);
         source_diagnostics::mark(selected, Stage::Receipt, Outcome::Enter);
         source_diagnostics::observed(
             selected,
             Stage::Receipt,
-            result.validate_for_event_append(scope),
+            result
+                .validate_for_event_append(scope)
+                .map_err(|_| malformed_append_response()),
         )?;
         Ok(result)
     }
@@ -1071,11 +1128,7 @@ impl TrellisServiceClient {
             } else {
                 source_diagnostics::send_error(source_selected, &error);
             }
-            if source_selected {
-                StackError::unavailable("trellis Source-content append transport failed")
-            } else {
-                StackError::unavailable(format!("trellis append failed: {error}"))
-            }
+            append_io_error(error)
         })?;
         source_diagnostics::mark(source_selected, Stage::Send, Outcome::ReturnedOk);
         Self::append_response_diagnostic(response, &request.scope, source_selected).await
@@ -1106,23 +1159,23 @@ impl SubstrateClient for TrellisServiceClient {
                 .await?
                 .send()
                 .await
-                .map_err(|_| {
-                    StackError::unavailable("append reconciliation transport unavailable")
-                })?;
+                .map_err(append_io_error)?;
             if response.status() != reqwest::StatusCode::OK {
                 return Err(provider_http_error(response, "reconcile", false).await);
             }
             let result = response
                 .json::<AppendReconciliation>()
                 .await
-                .map_err(|_| StackError::unavailable("append reconciliation response invalid"))?;
+                .map_err(append_io_error)?;
             if let AppendReconciliation::Committed { receipt } = &result {
-                receipt.validate_for_event_append(scope)?;
+                receipt
+                    .validate_for_event_append(scope)
+                    .map_err(|_| malformed_append_response())?;
             }
             Ok(result)
         })
         .await
-        .map_err(|_| StackError::unavailable("append reconciliation deadline exceeded"))?
+        .map_err(|_| append_timeout())?
     }
 
     async fn append_event(

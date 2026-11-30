@@ -1429,6 +1429,7 @@ trellis-export-<scope>-<tree_size>-<shorthash>/
   099-trellis-cli-linux-aarch64 ; OPTIONAL — statically linked verifier CLI binary
   099-trellis-cli-darwin-arm64 ; OPTIONAL — statically linked verifier CLI binary
   099-trellis-cli-windows-x86_64.exe ; OPTIONAL — statically linked verifier CLI binary
+  semantics/<spec>@<version>/replay.md ; REQUIRED for pin-enabled exports (§23.3.1)
 ```
 
 Files marked OPTIONAL may be omitted; a verifier MUST NOT fail solely on their absence.
@@ -1788,6 +1789,9 @@ VERIFY(E) -> VerificationReport
         (Re-derivation comparison — `signed_acts_manifest_mismatch` — is
         performed in the domain validator step after event processing, since it
         requires the readable event stream.)
+     h.1. If the manifest carries `trellis.export.case-pins.v1`, verify the
+          historical semantics paths and SHA-256 digests per §23.3.1.
+          The WOS validator checks the mirror against the authenticated ledger.
      i. After processing all registered extension members: enumerate the
         archive's members. Per-extension `*_unbound` findings (step 3.h) and
         the generic `bundle_unbound_member` finding (step 3.i) fire
@@ -2699,6 +2703,64 @@ A WOS runtime using Trellis as its custody backend — hereafter a "WOS-Trellis 
 
 `ledger_scope` for WOS-Trellis events is chosen by the Operator and MUST satisfy the §10.4 rules without exception. The recommended construction is one `ledger_scope` per WOS case (so that WOS governance events for one case form one chain), with case-ledger composition (§22.4) used when multiple response-ledger scopes must be referenced from the same case's governance chain. `ledger_scope` is signed into every event; a WOS event authored against one case MUST NOT later be replayed into another case's scope, because the domain-separated hashes (§9) would not match.
 
+#### 23.3.1 Case version pins (stack ADR 0071)
+
+Case-pin verification applies if and only if the signed manifest carries
+`trellis.export.case-pins.v1`, an anchored event carries `data.pin` or
+`pin` in its authored payload, or an anchored event is of type
+`wos.kernel.migration_pin_changed`. The presence of a malformed pin also
+triggers verification. A Phase 1 archive with none of these indicators
+remains verifiable under its original rules.
+
+In a pin-enabled WOS case, the first anchored event MUST carry an inline
+`pin` object in its authored payload. A WOS provenance record carries it
+as `data.pin`. A `wos.kernel.case_created` record MUST carry the case pin,
+including when intake evidence precedes it in the ledger. The four pin
+dimensions are `formspec.definitionVersion`, `wos.$wosWorkflowVersion`,
+`trellis.envelopeVersion`, and `trellis.conformanceClass`. Each value
+MUST contain non-whitespace text. The pin is authored payload data under §23.2 and uses the existing `PayloadRef`.
+
+A verifier MUST refuse a pin-enabled case if the first pin or the
+`case_created` pin is missing, unreadable, or malformed. A later explicit
+pin MUST equal the active pin. A Facts-tier
+`wos.kernel.migration_pin_changed` record changes the active pin only
+after verification of the transition. Its `data.priorPinSet` MUST match
+the active pin and its `data.newPinSet` MUST supply all four dimensions.
+The record carries `authorizingActorId`, `authorityBasis`, and
+`migrationRationale` under the WOS provenance schema. The pin verifier
+checks this recorded evidence and the transition. WOS owns the decision
+to authorize a migration.
+
+The current envelope lineage recognizes `phase-1` through `phase-4`.
+A transition MAY retain the same phase or advance within that lineage.
+The verifier MUST refuse an unknown phase or a backwards transition and
+MUST continue using the previous active pin after refusal. Breaking
+semantic changes require a new chain linked by supersession under stack
+ADR 0066.
+
+The manifest for a pin-enabled prefix MUST carry the registered
+`trellis.export.case-pins.v1` extension. Its `open_pin` mirrors the first
+anchored pin. Its `migrations` lists every verified transition in ledger
+order as a pair of canonical event hash and new pin. Its `semantics` map
+binds each relative member path to the SHA-256 digest of its exact bytes.
+These fields are covered by the existing manifest signature. Export
+metadata cannot establish or change the active pin.
+
+For each active version set, including after migration, the export MUST
+include the supported offline verification libraries under
+`semantics/<spec>@<version>/replay.md` for `formspec`, `wos`, and `trellis`.
+The version is the corresponding pin value. Encode each UTF-8 byte outside
+ASCII letters, digits, `-`, `_`, and `.` as `%HH` with uppercase hexadecimal.
+Shared paths occur once. The archive verifier MUST check presence and
+digest for every declared path and refuse unbound members. The WOS verifier
+MUST derive the exact member set from the verified ledger pins, select the
+matching embedded historical libraries, and compare their bytes against
+the inline copies. Unsupported historical libraries fail verification.
+The Formspec Definition version selects the member name and anchors the
+case's version. The Formspec library records the Response verification
+rules, while application Definitions and workflow decisions remain owned
+by Formspec and WOS under §22.2 and §23.7. Traceability is TR-CORE-184.
+
 ### 23.4 Event-type namespace and outcome-neutrality
 
 The `wos.*` event-type family is registered in the bound registry (§14) with the same outcome-neutrality discipline that §12.4 pins for all Trellis `event_type` identifiers:
@@ -3445,6 +3507,52 @@ InteropSidecarVerificationEntry = {
   kind_registered:      bool,
   phase_1_locked:       bool,
   failures:             [* tstr],
+}
+
+; --- WOS authored pin data (§23.3.1, stack ADR 0071) ----------------
+
+; Registered ExportManifestPayload.extensions["trellis.export.case-pins.v1"].
+CasePinsExportExtension = {
+  open_pin: CaseOpenPin,
+  migrations: [* [bstr .size 32, CaseOpenPin]],
+  semantics: {+ tstr => bstr .size 32},
+}
+; These shapes describe the authored payload inside PayloadRef.
+CasePinText = tstr .size (1..18446744073709551615)
+
+CaseOpenPin = {
+  formspec: { definitionVersion: CasePinText },
+  wos: { "$wosWorkflowVersion": CasePinText },
+  trellis: {
+    envelopeVersion: EnvelopeLineagePhase,
+    conformanceClass: CasePinText,
+  },
+}
+
+EnvelopeLineagePhase = "phase-1" / "phase-2" / "phase-3" / "phase-4"
+
+CaseOpenPinFields = (
+  pin: CaseOpenPin,
+)
+
+; WOS MigrationPinSet uses dotted property names in the WOS schema.
+MigrationPinSet = {
+  "formspec.definitionVersion": CasePinText,
+  "wos.$wosWorkflowVersion": CasePinText,
+  "trellis.envelopeVersion": EnvelopeLineagePhase,
+  "trellis.conformanceClass": CasePinText,
+}
+
+MigrationPinChangedData = {
+  priorPinSet: MigrationPinSet,
+  newPinSet: MigrationPinSet,
+  authorizingActorId: CasePinText,
+  authorityBasis: {
+    kind: "uri" / "actorPolicyRef",
+    value: CasePinText,
+  },
+  migrationRationale: CasePinText,
+  * tstr => any,
 }
 
 ; --- User-content attestation (ADR 0010) -----------------------------

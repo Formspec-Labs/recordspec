@@ -65,6 +65,9 @@ TAG_TRELLIS_CHECKPOINT_V1 = "trellis-checkpoint-v1"
 TAG_TRELLIS_MERKLE_LEAF_V1 = "trellis-merkle-leaf-v1"
 TAG_TRELLIS_MERKLE_INTERIOR_V1 = "trellis-merkle-interior-v1"
 EXTENSION_KEY = "trellis.export.intake-handoffs.v1"
+CASE_PINS_EXPORT_EXTENSION = "trellis.export.case-pins.v1"
+MIGRATED = "wos.kernel.migration_pin_changed"
+LIBRARIES = ROOT.parent.parent / "trellis-py" / "src" / "trellis_py" / "semantics"
 
 CLASSIFICATION = b"x-trellis-test/unclassified"
 RETENTION_TIER = 0
@@ -408,6 +411,15 @@ def public_handoff(response_hash: str) -> dict:
     }
 
 
+def public_case_pin(definition_version: str) -> dict:
+    """Core §23.3.1. Both anchored public-intake opening records carry the pin."""
+    return {
+        "formspec": {"definitionVersion": definition_version},
+        "wos": {"$wosWorkflowVersion": "1.0"},
+        "trellis": {"envelopeVersion": "phase-1", "conformanceClass": "core"},
+    }
+
+
 def intake_accepted_record(
     *,
     record_id: str,
@@ -434,6 +446,9 @@ def intake_accepted_record(
         data["definitionUrl"] = definition_url
     if definition_version is not None:
         data["definitionVersion"] = definition_version
+    if case_disposition == "createGovernedCase":
+        assert definition_version is not None
+        data["pin"] = public_case_pin(definition_version)
     if outputs is None:
         outputs = [case_ref]
     record = {
@@ -479,6 +494,7 @@ def case_created_record(
             "validationReportRef": handoff["validationReportRef"],
             "ledgerHeadRef": handoff["ledgerHeadRef"],
             "initiationMode": handoff["initiationMode"],
+            "pin": public_case_pin(handoff["definitionRef"]["version"]),
         },
         "inputs": [
             handoff["handoffId"],
@@ -751,6 +767,37 @@ def build_export(
     for name, value in extra_members.items():
         members_data[name] = value
 
+    first_record = cbor2.loads(event_payloads[0]["payload_ref"]["ciphertext"])
+    open_pin = first_record.get("data", {}).get("pin")
+    if open_pin is not None:
+        migrations = []
+        for event, event_hash in zip(event_payloads, canonical_hashes, strict=True):
+            if event["header"]["event_type"] == MIGRATED.encode():
+                data = cbor2.loads(event["payload_ref"]["ciphertext"])["data"]
+                new_pin = {}
+                for field, value in data["newPinSet"].items():
+                    group, key = field.split(".", 1)
+                    new_pin.setdefault(group, {})[key] = value
+                migrations.append([event_hash, new_pin])
+
+        semantics = {}
+        for pin in (open_pin, *(pin for _, pin in migrations)):
+            # These fixture versions contain only the unescaped path alphabet.
+            for spec, version, library in [
+                ("formspec", pin["formspec"]["definitionVersion"], "formspec-response-1.md"),
+                ("wos", pin["wos"]["$wosWorkflowVersion"], "wos-workflow-1.md"),
+                ("trellis", pin["trellis"]["envelopeVersion"], "trellis-phase-1.md"),
+            ]:
+                path = f"semantics/{spec}@{version}/replay.md"
+                members_data[path] = (LIBRARIES / library).read_bytes()
+                semantics[path] = sha256(members_data[path])
+        manifest_extensions = {
+            **manifest_extensions,
+            CASE_PINS_EXPORT_EXTENSION: {
+                "open_pin": open_pin, "migrations": migrations, "semantics": semantics,
+            },
+        }
+
     manifest_payload = {
         "format": "trellis-export/1",
         "version": 1,
@@ -809,6 +856,7 @@ def build_export(
         "notes": f"Fixture ledger_state for {export_id}; pack listed members into deterministic ZIP.",
     }
     write_bytes(out_dir / "input-ledger-state.cbor", dcbor(ledger_state))
+    pin_coverage = '    "TR-CORE-184",\n' if open_pin is not None else ""
     write_text(
         out_dir / "manifest.toml",
         f'''id          = "{export_id}"
@@ -826,7 +874,7 @@ tr_core = [
     "TR-CORE-067",
     "TR-CORE-110",
     "TR-CORE-134",
-]
+{pin_coverage}]
 tr_op = ["TR-OP-122"]
 
 [inputs]
@@ -1768,10 +1816,116 @@ phase checks closed shapes and exact native joins only."""
         )
 
 
+def write_archive_checks():
+    root, _, baseline, manifest = export_members_from_dir(OUT_EXPORT_007)
+    zip_dir = ROOT / "wos-case-pins" / "exports"
+    zip_dir.mkdir(exist_ok=True)
+    seed, public = load_seed_and_pubkey(KEY_ISSUER_001)
+    kid = derive_kid(SUITE_ID_PHASE_1, public)
+    member = "semantics/formspec@1.0.0/replay.md"
+
+    def variant(name, manifest, members, *, resign=True):
+        data = members.copy()
+        data["000-manifest.cbor"] = cose_sign1(
+            seed, kid, dcbor(manifest), ARTIFACT_TYPE_MANIFEST,
+        )
+        if not resign:
+            original = cbor2.loads(baseline["000-manifest.cbor"])
+            tampered = cbor2.loads(data["000-manifest.cbor"])
+            data["000-manifest.cbor"] = dcbor(cbor2.CBORTag(18, [*tampered.value[:3], original.value[3]]))
+        write_zip(zip_dir / f"{name}.zip", root_dir=root, members=sorted(data), data=data)
+
+    changed = copy.deepcopy(manifest)
+    changed["extensions"][CASE_PINS_EXPORT_EXTENSION]["open_pin"]["formspec"]["definitionVersion"] = "9.0.0"
+    variant("tampered-pin-mirror", changed, baseline, resign=False)
+    variant("mismatched-pin-mirror", changed, baseline)
+
+    changed = copy.deepcopy(manifest)
+    del changed["extensions"][CASE_PINS_EXPORT_EXTENSION]
+    variant("missing-pin-mirror", changed, {k: v for k, v in baseline.items()
+                                           if not k.startswith("semantics/")})
+
+    without_member = baseline.copy()
+    del without_member[member]
+    variant("missing-semantics-member", manifest, without_member)
+
+    corrupted = {**baseline, member: baseline[member] + b"\nChanged verification rules.\n"}
+    variant("tampered-semantics-member", manifest, corrupted)
+    changed = copy.deepcopy(manifest)
+    changed["extensions"][CASE_PINS_EXPORT_EXTENSION]["semantics"][member] = sha256(corrupted[member])
+    variant("resealed-semantics-member", changed, corrupted)
+
+    events = cbor2.loads(baseline["010-events.cbor"])
+    scope = manifest["scope"]
+    opening = manifest["extensions"][CASE_PINS_EXPORT_EXTENSION]["open_pin"]
+    updated = copy.deepcopy(opening)
+    updated["formspec"]["definitionVersion"] = "2.0.0"
+    signed = build_signed_append_event(
+        record={
+            "id": "acme_prov_01m53cmbc2e1grcyzxcehx4232",
+            "event": MIGRATED,
+            "data": {
+                "priorPinSet": {f"{group}.{key}": value for group, fields in opening.items()
+                                for key, value in fields.items()},
+                "newPinSet": {f"{group}.{key}": value for group, fields in updated.items()
+                              for key, value in fields.items()},
+                "authorizingActorId": "actor:supervisor",
+                "authorityBasis": {"kind": "uri", "value": "urn:policy:migration"},
+                "migrationRationale": "Use the approved case definition.",
+            },
+        },
+        case_id=PUBLIC_CASE_ID,
+        event_type=MIGRATED.encode(),
+        authored_at=ts(1776958380),
+        sequence=len(events),
+        prev_hash=canonical_event_hash(scope, cbor2.loads(events[-1].value[2])),
+    )
+    with tempfile.TemporaryDirectory() as scratch:
+        directory = Path(scratch)
+        build_export(
+            out_dir=directory,
+            export_id="wos-case-pin-migration",
+            description="Governed export with one valid change of Definition version.",
+            scope=scope,
+            generated_at=ts(1776958400),
+            checkpoint_timestamp=ts(1776958390),
+            events=[*[dcbor(event) for event in events], signed["event_bytes"]],
+            registry_version="x-trellis-test/registry-intake-v1",
+            readme_title="Case pin migration",
+            readme_body="A ledger-ordered migration with both historical libraries.",
+            extra_members={"063-intake-handoffs.cbor": baseline["063-intake-handoffs.cbor"]},
+            manifest_extensions={key: value for key, value in manifest["extensions"].items()
+                                 if key != CASE_PINS_EXPORT_EXTENSION},
+            report=EXPORT_ADMITTED,
+            domain_registry=build_domain_registry({
+                MIGRATED: {"privacy_class": "restricted", "binding_family": "wos.kernel"},
+            }),
+        )
+        (zip_dir / "valid-migration.zip").write_bytes((directory / "expected-export.zip").read_bytes())
+        root, _, migrated, migrated_manifest = export_members_from_dir(directory)
+
+    changed = copy.deepcopy(migrated_manifest)
+    changed["extensions"][CASE_PINS_EXPORT_EXTENSION]["migrations"] = []
+    variant("missing-migration-mirror", changed, migrated)
+    without_new_member = migrated.copy()
+    del without_new_member["semantics/formspec@2.0.0/replay.md"]
+    variant("missing-migration-semantics", migrated_manifest, without_new_member)
+
+    with zipfile.ZipFile(zip_dir / "pre-pin-public-intake-007.zip") as archive:
+        root = archive.namelist()[0].split("/", 1)[0]
+        historical = {path.split("/", 1)[1]: archive.read(path) for path in archive.namelist()}
+    historical_manifest = cbor2.loads(cbor2.loads(historical["000-manifest.cbor"]).value[2])
+    mirror = manifest["extensions"][CASE_PINS_EXPORT_EXTENSION]
+    historical_manifest["extensions"][CASE_PINS_EXPORT_EXTENSION] = mirror
+    historical.update({path: baseline[path] for path in mirror["semantics"]})
+    variant("mirror-without-event-pins", historical_manifest, historical)
+
+
 def main() -> None:
     build_vectors()
     build_source_content_publication_vectors()
     build_source_task_publication_vectors()
+    write_archive_checks()
 
 
 if __name__ == "__main__":

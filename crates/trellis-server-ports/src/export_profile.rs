@@ -11,7 +11,7 @@ use trellis_export_writer::{
     ExportEvidenceMember, PolicyClosureMember, SignedActsCatalogMember, SignedActsManifestMember,
     TrellisTimestamp,
 };
-use trellis_types::StoredEvent;
+use trellis_types::{CasePinExport, StoredEvent};
 
 /// Optional export-profile members supplied to `trellis-export-writer`.
 #[derive(Debug, Default)]
@@ -73,6 +73,18 @@ pub trait ExportProfile: Send + Sync {
         events: &[StoredEvent],
         generated_at: TrellisTimestamp,
     ) -> Result<ExportProfileMembers, StackError>;
+
+    /// Derives version evidence for a pin-enabled closed event snapshot.
+    ///
+    /// # Errors
+    /// Refuses invalid version history or unsupported historical semantics.
+    fn case_pin_export(
+        &self,
+        _scope: &[u8],
+        _events: &[StoredEvent],
+    ) -> Result<Option<CasePinExport>, StackError> {
+        Ok(None)
+    }
 
     /// Resolves signing facts for the selected signature events.
     ///

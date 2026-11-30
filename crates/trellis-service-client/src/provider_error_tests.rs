@@ -10,7 +10,7 @@ fn reply(status: u16, body: String) -> String {
     std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = [0; 16384];
-        stream.read(&mut request).unwrap();
+        assert_ne!(stream.read(&mut request).unwrap(), 0);
         let response = format!(
             "HTTP/1.1 {status} controlled\r\nContent-Type: application/problem+json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
             body.len()
@@ -92,7 +92,7 @@ async fn provider_chunked_refusal_stops_after_the_diagnostic_bound_without_waiti
     let server = std::thread::spawn(move || {
         let (mut stream, _) = listener.accept().unwrap();
         let mut request = [0; 16384];
-        stream.read(&mut request).unwrap();
+        assert_ne!(stream.read(&mut request).unwrap(), 0);
         let body = "x".repeat(16 * 1024);
         write!(
             stream,
@@ -138,7 +138,7 @@ async fn provider_transport_failure_remains_retryable_unavailable() {
 }
 
 #[tokio::test]
-async fn provider_response_timeout_remains_retryable_unavailable() {
+async fn provider_response_timeout_has_its_own_kind() {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let endpoint = format!("http://{}", listener.local_addr().unwrap());
     // Holding an unaccepted loopback listener prevents a response until the deadline.
@@ -153,6 +153,72 @@ async fn provider_response_timeout_remains_retryable_unavailable() {
         )
         .await
         .unwrap_err();
-    assert_eq!(error.status().as_u16(), 503);
+    assert_eq!(error.status().as_u16(), 504);
+    assert_eq!(
+        TrellisAppendFailureKind::from_stack_error(&error),
+        TrellisAppendFailureKind::Timeout
+    );
     drop(listener);
+}
+
+#[tokio::test]
+async fn append_failure_classification_preserves_malformed_unavailable_and_refusal() {
+    use TrellisAppendFailureKind::{MalformedResponse, Refused, Unavailable};
+
+    for (http_status, body, status, kind) in [
+        (200, "not JSON", 502, MalformedResponse),
+        (
+            200,
+            r#"{"eventId":"","sequence":0,"canonicalEventHash":"sha256:a","checkpointRef":"bad"}"#,
+            502,
+            MalformedResponse,
+        ),
+        (502, "gateway", 502, Unavailable),
+        (503, "busy", 503, Unavailable),
+        (403, "refused", 403, Refused),
+    ] {
+        let response = http::Response::builder()
+            .status(http_status)
+            .body(body)
+            .unwrap();
+        let error =
+            TrellisServiceClient::append_response(response.into(), &crate::test_ledger("case_123"))
+                .await
+                .unwrap_err();
+        assert_eq!(error.status().as_u16(), status);
+        assert_eq!(TrellisAppendFailureKind::from_stack_error(&error), kind);
+    }
+}
+
+#[tokio::test]
+async fn reconciliation_deadline_is_a_timeout_before_the_request_is_sent() {
+    use stack_common_auth::client_credentials::{ServiceAccessToken, TokenAcquisitionError};
+
+    struct PendingToken;
+
+    #[async_trait]
+    impl ClientCredentialsTokenProvider for PendingToken {
+        async fn access_token(&self) -> Result<ServiceAccessToken, TokenAcquisitionError> {
+            std::future::pending().await
+        }
+    }
+
+    let client = TrellisServiceClient::new(
+        TrellisServiceClientConfig::new("http://127.0.0.1:1")
+            .with_timeout(Duration::from_millis(1)),
+    )
+    .unwrap()
+    .with_token_provider(Arc::new(PendingToken))
+    .unwrap();
+    let lookup =
+        AppendReconciliationRequest::for_completion("test-key", "urn:test:certificate").unwrap();
+    let error = client
+        .reconcile_event(&crate::test_ledger("case_123"), &lookup)
+        .await
+        .unwrap_err();
+    assert_eq!(error.status().as_u16(), 504);
+    assert_eq!(
+        TrellisAppendFailureKind::from_stack_error(&error),
+        TrellisAppendFailureKind::Timeout
+    );
 }

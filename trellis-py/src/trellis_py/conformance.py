@@ -29,6 +29,7 @@ from trellis_py import verify_wos
 SOURCE_CONTENT_PUBLICATION = "source-content-publication"
 
 WOS_TAMPER_KINDS = {
+    "pin_missing",
     "native_provenance_invalid",
     "native_provenance_payload_unavailable",
     "protected_response_native_binding_mismatch",

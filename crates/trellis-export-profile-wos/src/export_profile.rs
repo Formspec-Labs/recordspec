@@ -14,17 +14,18 @@ use integrity_cbor::{
     Value, decode_cbor_value, map_lookup_bytes, map_lookup_map, map_lookup_optional_text,
     map_lookup_optional_value, map_lookup_text, map_lookup_value, sha256_bytes,
 };
+use integrity_verify::trellis::{DomainEvent, TrellisTimestamp as DomainTimestamp};
 use stack_common_error::StackError;
 use time::OffsetDateTime;
 use time::format_description::well_known::Rfc3339;
 use trellis_export_writer::{
     PolicyClosureMember, SignedActsCatalogMember, SignedActsManifestMember, TrellisTimestamp,
 };
-use trellis_types::StoredEvent;
+use trellis_types::{CasePinExport, StoredEvent};
 
 use trellis_server_ports::ExportProfileMembers;
 use trellis_server_ports::event_codec::{
-    cbor_bad_request, encode_value, event_hash, text_map, uint,
+    cbor_bad_request, encode_value, event_hash, event_summary, text_map, uint,
 };
 
 use crate::{wos_signature_admission_failed_event_type, wos_signature_affirmation_event_type};
@@ -139,6 +140,29 @@ pub(crate) fn build_export_profile_members(
         }),
         policy_closure,
     })
+}
+
+pub(crate) fn derive_case_pin_export(
+    scope: &[u8],
+    events: &[StoredEvent],
+) -> Result<Option<CasePinExport>, StackError> {
+    let domain_events = events
+        .iter()
+        .map(|event| {
+            let summary = event_summary(event)?;
+            Ok(DomainEvent {
+                event_type: summary.event_type,
+                payload: inline_payload_bytes(event)?,
+                canonical_event_hash: event_hash(scope, event)?,
+                authored_at: DomainTimestamp {
+                    seconds: summary.authored_at.unix_secs,
+                    nanos: summary.authored_at.subsec_nanos,
+                },
+            })
+        })
+        .collect::<Result<Vec<_>, StackError>>()?;
+    trellis_verify_wos::derive_case_pin_export(&domain_events)
+        .map_err(|finding| StackError::conflict(format!("{}: {}", finding.kind, finding.message)))
 }
 
 /// Builds the byte-deterministic `068-signed-acts-manifest.cbor` payload.

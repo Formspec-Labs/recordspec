@@ -1,0 +1,389 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "title": "ProofVerificationReport",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "reportId",
+    "caseId",
+    "generatedAt",
+    "producer",
+    "overallVerdict",
+    "summary",
+    "signingActs",
+    "ledgerVerification",
+    "custodyReceipts",
+    "findings"
+  ],
+  "properties": {
+    "reportId": {
+      "type": "string",
+      "minLength": 1
+    },
+    "caseId": {
+      "anyOf": [
+        {
+          "type": "string",
+          "minLength": 1
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "generatedAt": {
+      "anyOf": [
+        {
+          "type": "string",
+          "format": "date-time"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "producer": {
+      "$ref": "#/$defs/producer"
+    },
+    "overallVerdict": {
+      "enum": [
+        "valid",
+        "invalid",
+        "incomplete",
+        "advisory_findings"
+      ]
+    },
+    "summary": {
+      "$ref": "#/$defs/summary"
+    },
+    "signingActs": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/signingAct"
+      }
+    },
+    "ledgerVerification": {
+      "anyOf": [
+        {
+          "$ref": "#/$defs/ledger"
+        },
+        {
+          "type": "null"
+        }
+      ]
+    },
+    "custodyReceipts": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/receipt"
+      }
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "$ref": "#/$defs/finding"
+      }
+    }
+  },
+  "$defs": {
+    "producer": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "providerId",
+        "providerVersion",
+        "engine",
+        "assuranceTier"
+      ],
+      "properties": {
+        "providerId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "providerVersion": {
+          "type": "string",
+          "minLength": 1
+        },
+        "engine": {
+          "type": "string",
+          "minLength": 1
+        },
+        "assuranceTier": {
+          "type": "string",
+          "minLength": 1
+        }
+      }
+    },
+    "summary": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "totalSigningActs",
+        "validSigningActs",
+        "totalReceipts",
+        "validReceipts",
+        "ledgerEventsChecked",
+        "ledgerContinuityValid",
+        "hasFatalFindings"
+      ],
+      "properties": {
+        "totalSigningActs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "validSigningActs": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "totalReceipts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "validReceipts": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ledgerEventsChecked": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "ledgerContinuityValid": {
+          "type": "boolean"
+        },
+        "hasFatalFindings": {
+          "type": "boolean"
+        }
+      }
+    },
+    "signingAct": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "actId",
+        "signerIdentity",
+        "assertedRole",
+        "algorithm",
+        "keyId",
+        "signedAt",
+        "signatureValid",
+        "digestMatchesPayload",
+        "payloadDigest",
+        "intent"
+      ],
+      "properties": {
+        "actId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "signerIdentity": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "assertedRole": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "algorithm": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "keyId": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "signedAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "signatureValid": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "digestMatchesPayload": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "payloadDigest": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "intent": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "ledger": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "streamId",
+        "eventsChecked",
+        "merkleRoot",
+        "rootAnchored",
+        "continuityValid"
+      ],
+      "properties": {
+        "streamId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "eventsChecked": {
+          "type": "integer",
+          "minimum": 0
+        },
+        "merkleRoot": {
+          "type": "string",
+          "minLength": 1
+        },
+        "rootAnchored": {
+          "type": "boolean"
+        },
+        "continuityValid": {
+          "type": "boolean"
+        }
+      }
+    },
+    "receipt": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "receiptId",
+        "signerClass",
+        "coseValid",
+        "issuedAt"
+      ],
+      "properties": {
+        "receiptId": {
+          "type": "string",
+          "minLength": 1
+        },
+        "signerClass": {
+          "type": "string",
+          "minLength": 1
+        },
+        "coseValid": {
+          "anyOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        },
+        "issuedAt": {
+          "anyOf": [
+            {
+              "type": "string",
+              "format": "date-time"
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    },
+    "finding": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "code",
+        "severity",
+        "message",
+        "targetRef"
+      ],
+      "properties": {
+        "code": {
+          "type": "string",
+          "minLength": 1
+        },
+        "severity": {
+          "enum": [
+            "fatal",
+            "error",
+            "warning",
+            "advisory"
+          ]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1
+        },
+        "targetRef": {
+          "anyOf": [
+            {
+              "type": "string",
+              "minLength": 1
+            },
+            {
+              "type": "null"
+            }
+          ]
+        }
+      }
+    }
+  }
+}

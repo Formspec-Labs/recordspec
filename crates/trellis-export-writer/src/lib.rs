@@ -30,7 +30,8 @@ pub use integrity_hpke::{HPKE_SUITE1_AAD, HPKE_SUITE1_INFO};
 use stack_common_error::StackError;
 use trellis_types::merkle::{MerkleHasher, MerkleTree, TrellisHasher};
 use trellis_types::{
-    ArtifactType, CheckpointPayload, StoredCheckpoint, StoredEvent, checkpoint_digest,
+    ArtifactType, CASE_PINS_EXPORT_EXTENSION, CasePinExport, CheckpointPayload, StoredCheckpoint,
+    StoredEvent, checkpoint_digest, is_case_semantics_path,
 };
 #[doc(inline)]
 pub use trellis_witness_registry::WitnessKeyRegistry;
@@ -260,6 +261,8 @@ pub enum ExportEvidenceMember {
     CertificatesOfCompletion { bytes: Vec<u8> },
     /// Native open-clock JSON; composed verification checks canonical form.
     OpenClocks { bytes: Vec<u8> },
+    /// Signed case pin mirror and inline historical verification libraries.
+    CasePins(CasePinExport),
 }
 
 /// Export posture declaration carried in the manifest and rendered into the
@@ -694,6 +697,28 @@ fn prepare_evidence_members(
             ExportEvidenceMember::IntakeHandoffs { bytes } => (2, bytes),
             ExportEvidenceMember::CertificatesOfCompletion { bytes } => (3, bytes),
             ExportEvidenceMember::OpenClocks { bytes } => (4, bytes),
+            ExportEvidenceMember::CasePins(pins) => {
+                if !provided.insert(CASE_PINS_EXPORT_EXTENSION) || pins.semantics.is_empty() {
+                    return Err(StackError::bad_request(
+                        "missing or repeated case semantics",
+                    ));
+                }
+                for (path, bytes) in &pins.semantics {
+                    if !is_case_semantics_path(path) || bytes.is_empty() {
+                        return Err(StackError::bad_request(
+                            "invalid historical semantics member",
+                        ));
+                    }
+                    prepared
+                        .entries
+                        .push(BundleEntry::new(format!("{root}/{path}"), bytes.clone()));
+                }
+                prepared.bindings.push((
+                    Value::Text(CASE_PINS_EXPORT_EXTENSION.into()),
+                    pins.manifest_extension().map_err(StackError::bad_request)?,
+                ));
+                continue;
+            }
         };
         let (path, extension, digest_key) = EVIDENCE_BINDINGS[index];
         if !paths.insert(path.to_string()) {
@@ -762,7 +787,11 @@ fn prepare_evidence_members(
             .push(BundleEntry::new(format!("{root}/{path}"), bytes.clone()));
     }
     if let Some(Value::Map(entries)) = &input.extensions {
-        for (_, extension, _) in EVIDENCE_BINDINGS {
+        for extension in EVIDENCE_BINDINGS
+            .iter()
+            .map(|binding| binding.1)
+            .chain(std::iter::once(CASE_PINS_EXPORT_EXTENSION))
+        {
             if entries
                 .iter()
                 .any(|(key, _)| key.as_text() == Some(extension))

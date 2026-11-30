@@ -1,158 +1,322 @@
-//! ADR 0071 CaseOpenPin and migration transition verification.
+//! ADR 0071 case-open pins and migration transitions.
 
 #![forbid(unsafe_code)]
 
-use integrity_verify::trellis::{DomainEvent, DomainFinding, Severity};
-use trellis_types::{CaseOpenPin, MigrationPinChangedPayload};
+use std::collections::BTreeMap;
+use std::fmt::Write as _;
 
+use integrity_cbor::{
+    Value, decode_cbor_value, encode_canonical_cbor_value, map_lookup_optional_value,
+};
+use integrity_verify::trellis::{DomainEvent, DomainExport, DomainFinding, Severity};
+use trellis_types::{
+    CASE_PINS_EXPORT_EXTENSION, CaseOpenPin, CasePinExport, MigrationPinChangedPayload,
+};
+
+pub const PIN_MISSING: &str = "pin_missing";
 pub const PIN_MUTATION_REJECTED: &str = "pin_mutation_rejected";
 pub const PIN_INVALID: &str = "pin_invalid";
 pub const PIN_TRANSITION_INVALID: &str = "pin_transition_invalid";
 pub const WOS_MIGRATION_PIN_CHANGED_EVENT_TYPE: &str = "wos.kernel.migration_pin_changed";
 
-/// Extracts `CaseOpenPin` from an event payload if present.
-pub fn extract_pin(payload: &[u8]) -> Option<CaseOpenPin> {
-    // Try JSON first
-    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
-        if let Some(pin_val) = v.get("pin").or_else(|| v.get("caseOpenPin"))
-            && let Ok(pin) = serde_json::from_value::<CaseOpenPin>(pin_val.clone())
-        {
-            return Some(pin);
-        }
-        if let Some(data) = v.get("data")
-            && let Some(pin_val) = data.get("pin").or_else(|| data.get("caseOpenPin"))
-            && let Ok(pin) = serde_json::from_value::<CaseOpenPin>(pin_val.clone())
-        {
-            return Some(pin);
-        }
-    }
-    // Try CBOR
-    if let Ok(cbor_val) = integrity_cbor::decode_cbor_value(payload)
-        && let Ok(json_val) = serde_json::to_value(&cbor_val)
-    {
-        if let Some(pin_val) = json_val.get("pin").or_else(|| json_val.get("caseOpenPin"))
-            && let Ok(pin) = serde_json::from_value::<CaseOpenPin>(pin_val.clone())
-        {
-            return Some(pin);
-        }
-        if let Some(data) = json_val.get("data")
-            && let Some(pin_val) = data.get("pin").or_else(|| data.get("caseOpenPin"))
-            && let Ok(pin) = serde_json::from_value::<CaseOpenPin>(pin_val.clone())
-        {
-            return Some(pin);
-        }
-    }
-    None
+fn authored_payload(payload: &[u8]) -> Option<Value> {
+    serde_json::from_slice::<serde_json::Value>(payload)
+        .ok()
+        .and_then(|value| Value::serialized(&value).ok())
+        .or_else(|| decode_cbor_value(payload).ok())
 }
 
-/// Parses `MigrationPinChangedPayload` from a migration event payload.
+fn authored_field<'a>(record: &'a Value, key: &str) -> Option<&'a Value> {
+    map_lookup_optional_value(record.as_map()?, key)
+}
+
+fn read_pin(payload: &Value, wos_record: bool) -> Result<Option<CaseOpenPin>, &'static str> {
+    let inline = authored_field(payload, "pin");
+    let data = authored_field(payload, "data");
+    if inline.is_some() && (wos_record || data.is_some()) {
+        return Err("a WOS provenance pin must be carried in data.pin");
+    }
+    inline
+        .or_else(|| authored_field(data?, "pin"))
+        .map(|value| {
+            let pin: CaseOpenPin = serde_json::to_value(value)
+                .and_then(serde_json::from_value)
+                .map_err(|_| "malformed case pin")?;
+            pin.validate()?;
+            Ok(pin)
+        })
+        .transpose()
+}
+
+/// Extracts a well-formed pin from an authored payload.
+pub fn extract_pin(payload: &[u8]) -> Option<CaseOpenPin> {
+    read_pin(&authored_payload(payload)?, false).ok().flatten()
+}
+
+/// Parses a WOS migration record's authored data.
 pub fn parse_migration_pin_changed(
     payload: &[u8],
 ) -> Result<MigrationPinChangedPayload, &'static str> {
-    if let Ok(v) = serde_json::from_slice::<serde_json::Value>(payload) {
-        if let Ok(record) = serde_json::from_value::<MigrationPinChangedPayload>(v.clone()) {
-            return Ok(record);
-        }
-        if let Some(data) = v.get("data")
-            && let Ok(record) = serde_json::from_value::<MigrationPinChangedPayload>(data.clone())
-        {
-            return Ok(record);
-        }
-    }
-    if let Ok(cbor_val) = integrity_cbor::decode_cbor_value(payload)
-        && let Ok(json_val) = serde_json::to_value(&cbor_val)
-    {
-        if let Ok(record) = serde_json::from_value::<MigrationPinChangedPayload>(json_val.clone()) {
-            return Ok(record);
-        }
-        if let Some(data) = json_val.get("data")
-            && let Ok(record) = serde_json::from_value::<MigrationPinChangedPayload>(data.clone())
-        {
-            return Ok(record);
-        }
-    }
-    Err("payload is not a valid MigrationPinChanged record")
+    let value = authored_payload(payload).ok_or("missing or unreadable migration payload")?;
+    parse_migration_data(&value)
 }
 
-/// Verifies CaseOpenPin immutability and valid MigrationPinChanged transitions across an event chain (ADR 0071).
-pub(crate) fn validate_pin_semantics(events: &[DomainEvent]) -> Vec<DomainFinding> {
+fn parse_migration_data(payload: &Value) -> Result<MigrationPinChangedPayload, &'static str> {
+    authored_field(payload, "data")
+        .and_then(|data| {
+            serde_json::to_value(data)
+                .and_then(serde_json::from_value)
+                .ok()
+        })
+        .ok_or("payload is not a valid MigrationPinChanged record")
+}
+
+fn next_pin(
+    active: Option<&CaseOpenPin>,
+    payload: Option<&Value>,
+) -> Result<CaseOpenPin, &'static str> {
+    let active = active.ok_or("MigrationPinChanged requires a valid active case pin")?;
+    let payload = payload.ok_or("missing or unreadable migration payload")?;
+    let record = parse_migration_data(payload)?;
+    if let Some(pin) = read_pin(payload, true)?
+        && &pin != active
+    {
+        return Err("migration event pin differs from active case pin");
+    }
+    if record.authorizing_actor_id.trim().is_empty()
+        || record.authority_basis.value().trim().is_empty()
+        || record.migration_rationale.trim().is_empty()
+    {
+        return Err("MigrationPinChanged requires actor, authority basis, and rationale");
+    }
+    let prior = CaseOpenPin::from(record.prior_pin_set);
+    if &prior != active {
+        return Err("MigrationPinChanged priorPinSet does not match active case pin");
+    }
+    let next = CaseOpenPin::from(record.new_pin_set);
+    next.validate()?;
+    if next.trellis.envelope_phase()? < active.trellis.envelope_phase()? {
+        return Err("MigrationPinChanged cannot move to an earlier Trellis envelope phase");
+    }
+    Ok(next)
+}
+
+type PinHistory = (CaseOpenPin, Vec<([u8; 32], CaseOpenPin)>);
+
+fn inspect_case_pins(
+    events: &[DomainEvent],
+    mut pin_enabled: bool,
+) -> (Option<PinHistory>, Vec<DomainFinding>) {
     let mut findings = Vec::new();
-    let mut current_pin: Option<CaseOpenPin> = None;
+    let mut open = None;
+    let mut active = None;
+    let mut migrations = Vec::new();
+    let mut unpinned_case_created = Vec::new();
 
-    for event in events {
-        let Some(payload) = event.payload.as_deref() else {
-            continue;
+    for (index, event) in events.iter().enumerate() {
+        let mut fail = |kind, detail| {
+            findings.push(DomainFinding::new(
+                kind,
+                Some(event.canonical_event_hash),
+                Severity::Failure,
+                detail,
+            ));
         };
-
+        let payload = event.payload.as_deref().and_then(authored_payload);
+        let case_created = event.event_type == crate::event_types::wos_case_created_event_type();
         if event.event_type == WOS_MIGRATION_PIN_CHANGED_EVENT_TYPE {
-            match parse_migration_pin_changed(payload) {
-                Ok(record) => {
-                    if let Some(active) = &current_pin
-                        && active != &record.prior_pin_set
-                    {
-                        findings.push(DomainFinding::new(
-                            PIN_TRANSITION_INVALID,
-                            Some(event.canonical_event_hash),
-                            Severity::Failure,
-                            "MigrationPinChanged priorPinSet does not match active case pin",
-                        ));
-                    }
-                    if let Err(err) = record.new_pin_set.validate() {
-                        findings.push(DomainFinding::new(
-                            PIN_TRANSITION_INVALID,
-                            Some(event.canonical_event_hash),
-                            Severity::Failure,
-                            err,
-                        ));
-                    } else {
-                        current_pin = Some(record.new_pin_set);
-                    }
+            pin_enabled = true;
+            if index == 0 {
+                fail(PIN_MISSING, "first anchored case event requires a case pin");
+                continue;
+            }
+            match next_pin(active.as_ref(), payload.as_ref()) {
+                Ok(pin) => {
+                    migrations.push((event.canonical_event_hash, pin.clone()));
+                    active = Some(pin);
                 }
-                Err(err) => {
-                    findings.push(DomainFinding::new(
-                        PIN_TRANSITION_INVALID,
-                        Some(event.canonical_event_hash),
-                        Severity::Failure,
-                        err,
-                    ));
-                }
+                Err(detail) => fail(PIN_TRANSITION_INVALID, detail),
             }
             continue;
         }
 
-        // Check if event carries an explicit pin
-        if let Some(pin) = extract_pin(payload) {
-            if let Err(err) = pin.validate() {
-                findings.push(DomainFinding::new(
-                    PIN_INVALID,
-                    Some(event.canonical_event_hash),
-                    Severity::Failure,
-                    err,
-                ));
-                continue;
-            }
-
-            match &current_pin {
-                None => {
-                    // First pin observed in chain (case-open event)
-                    current_pin = Some(pin);
-                }
-                Some(active) => {
-                    if active != &pin {
-                        // Unauthorized pin mutation without MigrationPinChanged!
-                        findings.push(DomainFinding::new(
-                            PIN_MUTATION_REJECTED,
-                            Some(event.canonical_event_hash),
-                            Severity::Failure,
-                            "unauthorized pin mutation in event chain without MigrationPinChanged transition",
-                        ));
-                    }
+        match payload.as_ref().map_or(Ok(None), |record| {
+            read_pin(record, event.event_type.starts_with("wos."))
+        }) {
+            Ok(Some(pin)) => {
+                pin_enabled = true;
+                if index == 0 {
+                    open = Some(pin.clone());
+                    active = Some(pin);
+                } else if active.as_ref().is_some_and(|current| current != &pin) {
+                    fail(
+                        PIN_MUTATION_REJECTED,
+                        "event pin differs from active case pin",
+                    );
                 }
             }
+            Ok(None) if case_created => unpinned_case_created.push(event.canonical_event_hash),
+            Err(detail) => {
+                pin_enabled = true;
+                fail(PIN_INVALID, detail);
+            }
+            Ok(None) => {}
         }
     }
 
-    findings
+    if pin_enabled {
+        findings.extend(unpinned_case_created.into_iter().map(|hash| {
+            DomainFinding::new(
+                PIN_MISSING,
+                Some(hash),
+                Severity::Failure,
+                "case_created requires a readable case pin",
+            )
+        }));
+        let first_hash = events.first().map(|event| event.canonical_event_hash);
+        if open.is_none()
+            && !findings
+                .iter()
+                .any(|finding| finding.event_hash == first_hash)
+        {
+            findings.insert(
+                0,
+                DomainFinding::new(
+                    PIN_MISSING,
+                    first_hash,
+                    Severity::Failure,
+                    "first anchored case event requires a case pin",
+                ),
+            );
+        }
+    }
+    (open.map(|pin| (pin, migrations)), findings)
+}
+
+/// Verifies case pin continuity in anchored chain order.
+pub(crate) fn validate_pin_semantics(events: &[DomainEvent]) -> Vec<DomainFinding> {
+    inspect_case_pins(events, false).1
+}
+
+const FORMSPEC_RESPONSE_V1: &[u8] =
+    include_bytes!("../../../trellis-py/src/trellis_py/semantics/formspec-response-1.md");
+const WOS_WORKFLOW_V1: &[u8] =
+    include_bytes!("../../../trellis-py/src/trellis_py/semantics/wos-workflow-1.md");
+const TRELLIS_PHASE_1: &[u8] =
+    include_bytes!("../../../trellis-py/src/trellis_py/semantics/trellis-phase-1.md");
+
+fn semantics_path(spec: &str, version: &str) -> String {
+    let mut path = format!("semantics/{spec}@");
+    for byte in version.bytes() {
+        if byte.is_ascii_alphanumeric() || b"._-".contains(&byte) {
+            path.push(char::from(byte));
+        } else {
+            let _ = write!(path, "%{byte:02X}");
+        }
+    }
+    path.push_str("/replay.md");
+    path
+}
+
+/// Derives the signed case pin history and its offline libraries.
+///
+/// # Errors
+/// Refuses invalid authored pin history and unsupported historical libraries.
+pub fn derive_case_pin_export(
+    events: &[DomainEvent],
+) -> Result<Option<CasePinExport>, DomainFinding> {
+    collect_case_pin_export(events, false)
+}
+
+fn collect_case_pin_export(
+    events: &[DomainEvent],
+    mirror_declared: bool,
+) -> Result<Option<CasePinExport>, DomainFinding> {
+    let (history, findings) = inspect_case_pins(events, mirror_declared);
+    if let Some(finding) = findings.into_iter().next() {
+        return Err(finding);
+    }
+    let Some((open_pin, migrations)) = history else {
+        return Ok(None);
+    };
+    let first_hash = events.first().map(|event| event.canonical_event_hash);
+    let mut semantics = BTreeMap::new();
+    for (event_hash, pin) in std::iter::once((first_hash, &open_pin))
+        .chain(migrations.iter().map(|(hash, pin)| (Some(*hash), pin)))
+    {
+        let wos = pin.wos.wos_workflow_version.as_str();
+        let trellis = pin.trellis.envelope_version.as_str();
+        if !matches!(wos, "1.0" | "1.0.0") || trellis != "phase-1" {
+            return Err(DomainFinding::new(
+                "pin_semantics_unsupported",
+                event_hash,
+                Severity::Failure,
+                format!("no offline verification library for WOS {wos} and Trellis {trellis}"),
+            ));
+        }
+        for (spec, version, bytes) in [
+            (
+                "formspec",
+                pin.formspec.definition_version.as_str(),
+                FORMSPEC_RESPONSE_V1,
+            ),
+            ("wos", wos, WOS_WORKFLOW_V1),
+            ("trellis", trellis, TRELLIS_PHASE_1),
+        ] {
+            semantics
+                .entry(semantics_path(spec, version))
+                .or_insert_with(|| bytes.to_vec());
+        }
+    }
+    Ok(Some(CasePinExport {
+        open_pin,
+        migrations,
+        semantics,
+    }))
+}
+
+pub(crate) fn validate_pin_export(export: &DomainExport<'_>) -> Option<DomainFinding> {
+    let actual = export.manifest_extensions.get(CASE_PINS_EXPORT_EXTENSION);
+    // Event validation already reports continuity failures. Only emit an extra
+    // failure here when the manifest itself declared the pin-enabled profile.
+    let expected = match derive_case_pin_export(export.events) {
+        Ok(Some(expected)) => expected,
+        Ok(None) if actual.is_some() => return collect_case_pin_export(export.events, true).err(),
+        Ok(None) => return None,
+        Err(finding) if finding.kind == "pin_semantics_unsupported" => return Some(finding),
+        Err(_) => return None,
+    };
+    let failure = |kind, detail| DomainFinding::new(kind, None, Severity::Failure, detail);
+    let Some(actual) = actual else {
+        return Some(failure(
+            "pin_mirror_missing",
+            "governed export requires a signed case pin mirror",
+        ));
+    };
+    let Ok(expected_bytes) = expected
+        .manifest_extension()
+        .and_then(|value| encode_canonical_cbor_value(&value).map_err(|err| err.to_string()))
+    else {
+        return Some(failure(
+            "pin_mirror_invalid",
+            "case pin mirror could not be encoded",
+        ));
+    };
+    if actual != &expected_bytes {
+        return Some(failure(
+            "pin_mirror_mismatch",
+            "signed case pins or semantics digests differ from ledger-derived values",
+        ));
+    }
+    for (path, bytes) in expected.semantics {
+        if export.members.get(&path) != Some(&bytes) {
+            return Some(failure(
+                "pin_semantics_member_mismatch",
+                "inline historical semantics differ from the embedded library",
+            ));
+        }
+    }
+    None
 }
 
 #[cfg(test)]
@@ -176,16 +340,32 @@ mod tests {
         CaseOpenPin::new(def_ver, "1.0.0", "phase-1", "complete")
     }
 
+    fn migration(prior: &CaseOpenPin, new: &CaseOpenPin) -> serde_json::Value {
+        let flatten = |pin: &CaseOpenPin| {
+            serde_json::json!({
+                "formspec.definitionVersion": pin.formspec.definition_version,
+                "wos.$wosWorkflowVersion": pin.wos.wos_workflow_version,
+                "trellis.envelopeVersion": pin.trellis.envelope_version,
+                "trellis.conformanceClass": pin.trellis.conformance_class,
+            })
+        };
+        serde_json::json!({
+            "data": {
+                "priorPinSet": flatten(prior),
+                "newPinSet": flatten(new),
+                "authorityBasis": {"kind": "uri", "value": "urn:policy:migrate"},
+                "authorizingActorId": "actor:director",
+                "migrationRationale": "Routine definition upgrade",
+            }
+        })
+    }
+
     #[test]
     fn pin_cbor_boundaries_refuse_duplicate_keys_and_trailing_bytes() {
         let pin = sample_pin("1.0.0");
         let fixtures = [
             serde_json::json!({"pin": pin}),
-            serde_json::json!({
-                "caseId": "case-001", "priorPinSet": pin, "newPinSet": sample_pin("2.0.0"),
-                "migrationPolicyRef": "urn:agency:policy:migrate-v2", "authorizingActorId": "actor:director",
-                "migrationRationale": "Routine definition upgrade", "timestamp": "2026-10-23T00:00:00Z"
-            }),
+            migration(&pin, &sample_pin("2.0.0")),
         ];
         for (index, fixture) in fixtures.iter().enumerate() {
             let accepted = |bytes: &[u8]| {
@@ -231,7 +411,7 @@ mod tests {
             "wos.kernel.case_created",
             serde_json::json!({
                 "id": "prov-1",
-                "pin": pin,
+                "data": {"pin": pin},
                 "actorId": "staff"
             }),
             1,
@@ -262,7 +442,7 @@ mod tests {
             "wos.kernel.case_created",
             serde_json::json!({
                 "id": "prov-1",
-                "pin": pin1,
+                "data": {"pin": pin1},
                 "actorId": "staff"
             }),
             1,
@@ -272,7 +452,7 @@ mod tests {
             "wos.kernel.signature_affirmation",
             serde_json::json!({
                 "id": "prov-2",
-                "pin": pin2,
+                "data": {"pin": pin2},
                 "actorId": "staff"
             }),
             2,
@@ -293,7 +473,7 @@ mod tests {
             "wos.kernel.case_created",
             serde_json::json!({
                 "id": "prov-1",
-                "pin": pin_v1,
+                "data": {"pin": pin_v1},
                 "actorId": "staff"
             }),
             1,
@@ -302,15 +482,7 @@ mod tests {
         // Valid MigrationPinChanged transition
         let migration_event = make_event(
             WOS_MIGRATION_PIN_CHANGED_EVENT_TYPE,
-            serde_json::json!({
-                "caseId": "case-001",
-                "priorPinSet": pin_v1,
-                "newPinSet": pin_v2,
-                "migrationPolicyRef": "urn:agency:policy:migrate-v2",
-                "authorizingActorId": "actor:director",
-                "migrationRationale": "Routine definition upgrade",
-                "timestamp": "2026-10-23T00:00:00Z"
-            }),
+            migration(&pin_v1, &pin_v2),
             2,
         );
 
@@ -319,7 +491,7 @@ mod tests {
             "wos.kernel.signature_affirmation",
             serde_json::json!({
                 "id": "prov-3",
-                "pin": pin_v2,
+                "data": {"pin": pin_v2},
                 "actorId": "staff"
             }),
             3,
@@ -343,7 +515,7 @@ mod tests {
             "wos.kernel.case_created",
             serde_json::json!({
                 "id": "prov-1",
-                "pin": pin_v1,
+                "data": {"pin": pin_v1},
                 "actorId": "staff"
             }),
             1,
@@ -352,15 +524,7 @@ mod tests {
         // Transition claims wrong prior pin
         let migration_event = make_event(
             WOS_MIGRATION_PIN_CHANGED_EVENT_TYPE,
-            serde_json::json!({
-                "caseId": "case-001",
-                "priorPinSet": wrong_prior,
-                "newPinSet": pin_v2,
-                "migrationPolicyRef": "urn:agency:policy:migrate-v2",
-                "authorizingActorId": "actor:director",
-                "migrationRationale": "Wrong prior",
-                "timestamp": "2026-10-23T00:00:00Z"
-            }),
+            migration(&wrong_prior, &pin_v2),
             2,
         );
 
@@ -382,7 +546,7 @@ mod tests {
             "wos.kernel.case_created",
             serde_json::json!({
                 "id": "prov-1",
-                "pin": malformed_pin,
+                "data": {"pin": malformed_pin},
                 "actorId": "staff"
             }),
             1,

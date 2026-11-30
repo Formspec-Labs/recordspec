@@ -21,6 +21,9 @@ mod event_types;
 mod findings;
 mod native_provenance;
 mod policy_closure;
+mod proof_html;
+mod proof_output;
+pub mod proof_report;
 mod records;
 #[doc(inline)]
 pub use records::ProtectedResponseOpeningV1;
@@ -28,6 +31,7 @@ pub mod pin_semantics;
 mod rescission;
 mod signature_encoder;
 mod signed_acts;
+mod signing_evidence;
 mod source_formal;
 mod source_original;
 pub mod source_proof_package;
@@ -41,17 +45,28 @@ mod tests;
 #[cfg(test)]
 mod source_publication_tests;
 
-pub use certificate_html::{CertificateHtml, certificate_html_from_export};
+pub use certificate_html::{
+    CertificateHtml, certificate_html_from_export, certificate_html_from_export_with_evidence,
+};
 pub use certificate_resolver::WosFormspecResolver;
 pub use findings::{
     WosDomainReport, WosFinding, WosLayeredVerificationReport, WosRelyingPartyVerdict,
     WosVerificationReport,
 };
+pub use proof_html::{render_proof_failure_html, render_proof_report_html};
+pub use proof_output::{
+    verify_export_zip_proof_report, verify_export_zip_proof_report_with_signing_evidence,
+};
+pub use proof_report::ProofVerificationReport;
 #[doc(inline)]
 pub use signature_encoder::{
     SignatureCatalogError, encode_signature_affirmations_v1, signature_catalog_row,
 };
 pub use signed_acts::{derive_signed_acts_manifest_v1, encode_signed_acts_manifest_v1};
+pub use signing_evidence::{
+    MAX_SIGNING_EVIDENCE_BYTES, OfflineSigningEvidence, OriginalSigningActEvidence,
+    SignedCustodyReceiptEvidence, TrustedReceiptKey, TrustedSigningKey, signing_evidence_from_json,
+};
 #[doc(inline)]
 pub use source_proof_package::{
     OriginalContextProofV1, ProtectedSourceProofPackageLocatorV1,

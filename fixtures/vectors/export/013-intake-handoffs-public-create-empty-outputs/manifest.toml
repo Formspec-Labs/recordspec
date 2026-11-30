@@ -13,6 +13,7 @@ tr_core = [
     "TR-CORE-067",
     "TR-CORE-110",
     "TR-CORE-134",
+    "TR-CORE-184",
 ]
 tr_op = ["TR-OP-122"]
 
@@ -21,7 +22,7 @@ ledger_state = "input-ledger-state.cbor"
 
 [expected]
 zip        = "expected-export.zip"
-zip_sha256 = "4281bd6c46ff0af5b89258c81e5b82036956c274968da249b20f5ac1b4b1ef81"
+zip_sha256 = "89e53d05f10dec5aba13baa479048cebe9b58029ad6009e9ee8fa84bb7384da5"
 
 [expected.report]
 structure_verified   = true

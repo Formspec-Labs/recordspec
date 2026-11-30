@@ -8,7 +8,8 @@
 use integrity_cbor::domain_separated_sha256;
 use stack_common_error::StackError;
 use trellis_export_writer::{
-    ExportSealFence, ExportWriterInput, RegistrySnapshot as ExportRegistrySnapshot, write_export,
+    ExportEvidenceMember, ExportSealFence, ExportWriterInput,
+    RegistrySnapshot as ExportRegistrySnapshot, write_export,
 };
 use trellis_server_ports::{ExportRows, LedgerScope};
 
@@ -85,6 +86,12 @@ pub(crate) async fn assemble(
     let export_profile = state
         .export_profile
         .profile_members(scope, &events, generated_at)?;
+    evidence_members.extend(
+        state
+            .export_profile
+            .case_pin_export(scope, &events)?
+            .map(ExportEvidenceMember::CasePins),
+    );
     let package = write_export(ExportWriterInput {
         scope: scope.to_vec(),
         events,

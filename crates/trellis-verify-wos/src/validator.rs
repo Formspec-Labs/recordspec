@@ -29,18 +29,23 @@ impl RecordValidator for WosRecordValidator {
 
     fn validate_export(&self, export: DomainExport<'_>) -> Vec<DomainFinding> {
         let mut findings = crate::catalog::validate_catalogs(&export);
-        findings.extend(crate::clock_semantics::validate_open_clock_export(&export));
-        findings.extend(crate::signed_acts::validate_signed_acts_projection(&export));
-        findings.extend(crate::signed_acts::validate_signed_acts_manifest_extension(
-            &export,
-        ));
-        findings.extend(crate::policy_closure::validate_policy_closure(&export));
+        validate_common_export(&export, &mut findings);
         findings
     }
 
     fn response_proof_resolver(&self) -> &dyn ResponseProofResolver {
         &WOS_FORMSPEC_RESOLVER
     }
+}
+
+fn validate_common_export(export: &DomainExport<'_>, findings: &mut Vec<DomainFinding>) {
+    findings.extend(crate::clock_semantics::validate_open_clock_export(export));
+    findings.extend(crate::signed_acts::validate_signed_acts_projection(export));
+    findings.extend(crate::signed_acts::validate_signed_acts_manifest_extension(
+        export,
+    ));
+    findings.extend(crate::policy_closure::validate_policy_closure(export));
+    findings.extend(crate::pin_semantics::validate_pin_export(export));
 }
 
 /// WOS checks with an explicitly selected external operator trust registry.
@@ -70,12 +75,7 @@ impl RecordValidator for SourceContentPublicationValidator<'_> {
 
     fn validate_export(&self, export: DomainExport<'_>) -> Vec<DomainFinding> {
         let mut findings = crate::catalog::validate_source_content_publication_catalogs(&export);
-        findings.extend(crate::clock_semantics::validate_open_clock_export(&export));
-        findings.extend(crate::signed_acts::validate_signed_acts_projection(&export));
-        findings.extend(crate::signed_acts::validate_signed_acts_manifest_extension(
-            &export,
-        ));
-        findings.extend(crate::policy_closure::validate_policy_closure(&export));
+        validate_common_export(&export, &mut findings);
         findings
     }
 
@@ -130,12 +130,7 @@ impl<V: crate::SourceTaskContentVerifier> RecordValidator
             self.profile,
             self.verifier,
         );
-        findings.extend(crate::clock_semantics::validate_open_clock_export(&export));
-        findings.extend(crate::signed_acts::validate_signed_acts_projection(&export));
-        findings.extend(crate::signed_acts::validate_signed_acts_manifest_extension(
-            &export,
-        ));
-        findings.extend(crate::policy_closure::validate_policy_closure(&export));
+        validate_common_export(&export, &mut findings);
         findings
     }
     fn response_proof_resolver(&self) -> &dyn ResponseProofResolver {
@@ -172,12 +167,7 @@ impl<T: crate::SourceTaskContentVerifier, I: crate::SourceIntakeContentVerifier>
             self.tasks,
             self.intakes,
         );
-        findings.extend(crate::clock_semantics::validate_open_clock_export(&export));
-        findings.extend(crate::signed_acts::validate_signed_acts_projection(&export));
-        findings.extend(crate::signed_acts::validate_signed_acts_manifest_extension(
-            &export,
-        ));
-        findings.extend(crate::policy_closure::validate_policy_closure(&export));
+        validate_common_export(&export, &mut findings);
         findings
     }
     fn response_proof_resolver(&self) -> &dyn ResponseProofResolver {

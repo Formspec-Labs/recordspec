@@ -595,12 +595,17 @@ fn validator_ignores_clock_shaped_payload_on_non_clock_event_type() {
     // payload happens to deserialize as a clock record MUST NOT participate
     // in segment validation, even when followed by a real conflicting
     // clock_started — there is no "paused" segment to mismatch against.
+    let opened = clock_started("clock-1", "review", Some("fed-calendar"));
+    let mut opened =
+        serde_json::to_value(integrity_cbor::decode_cbor_value(&opened).unwrap()).unwrap();
+    opened["data"]["pin"] = serde_json::to_value(trellis_types::CaseOpenPin::new(
+        "1.0.0", "1.0", "phase-1", "core",
+    ))
+    .unwrap();
+    let mut payload = Vec::new();
+    ciborium::into_writer(&opened, &mut payload).unwrap();
     let findings = WosRecordValidator.validate_events(&[
-        event(
-            wos_case_created_event_type(),
-            1,
-            Some(clock_started("clock-1", "review", Some("fed-calendar"))),
-        ),
+        event(wos_case_created_event_type(), 1, Some(payload)),
         event(
             wos_governance_clock_started_event_type(),
             2,

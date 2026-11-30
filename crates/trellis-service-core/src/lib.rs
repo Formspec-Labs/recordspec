@@ -2230,11 +2230,53 @@ mod tests {
             .unwrap()
     }
 
+    #[tokio::test]
+    async fn checkpoint_export_signs_ledger_pins_and_inlines_historical_libraries() {
+        let app = router(test_state()).expect("router");
+        let mut body: serde_json::Value =
+            serde_json::from_slice(&append_body("idem-pinned-case")).unwrap();
+        let pin = trellis_types::CaseOpenPin::new("1.0.0", "1.0", "phase-1", "Core");
+        body["payload"]["data"] = serde_json::json!({"pin": pin});
+        let receipt = post_append(
+            &app,
+            "/v1/scopes/case_pinned/events",
+            serde_json::to_vec(&body).unwrap(),
+        )
+        .await;
+        let zip = pinned_zip(&app, "case_pinned", &receipt).await;
+        let (report, evidence) = integrity_verify::trellis::verify_export_zip_with_evidence(
+            &zip,
+            &trellis_verify_wos::WosRecordValidator,
+            |evidence| {
+                assert!(
+                    evidence
+                        .manifest_extensions
+                        .contains_key(trellis_types::CASE_PINS_EXPORT_EXTENSION)
+                );
+                assert_eq!(
+                    evidence
+                        .members
+                        .keys()
+                        .filter(|path| path.starts_with("semantics/"))
+                        .count(),
+                    3
+                );
+            },
+        );
+        assert!(evidence.is_some(), "{report:?}");
+        assert!(report.trellis.integrity_verified, "{report:?}");
+        assert!(report.domain_findings.is_empty(), "{report:?}");
+    }
+
     fn append_body(idempotency_key: &str) -> Vec<u8> {
-        let mut record = ProvenanceRecord::blank(&fixture_minter(), ProvenanceKind::CaseCreated);
+        wos_append_body(idempotency_key, ProvenanceKind::CaseCreated)
+    }
+
+    fn wos_append_body(idempotency_key: &str, kind: ProvenanceKind) -> Vec<u8> {
+        let mut record = ProvenanceRecord::blank(&fixture_minter(), kind);
         record.id = format!("prov-{idempotency_key}");
         let body = SubstrateAppendBody {
-            event_type: "wos.kernel.case_created".to_string(),
+            event_type: kind.canonical_event_literal().unwrap().to_owned(),
             idempotency_key: idempotency_key.to_string(),
             actor: trellis_service_client::AppendActor::service("wos-server"),
             payload: serde_json::to_value(record).unwrap(),
@@ -2617,7 +2659,7 @@ mod tests {
             .clone()
             .oneshot(post_request(
                 &format!("/v1/scopes/{scope}/events"),
-                append_body("if034-062-later-ordinary"),
+                wos_append_body("if034-062-later-ordinary", ProvenanceKind::NoteAdded),
             ))
             .await
             .unwrap();

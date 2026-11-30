@@ -5,8 +5,14 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+serde_json = "1"
 trellis-cddl = { path = "../trellis-cddl" }
 trellis-core = { path = "../trellis-core" }
 trellis-store-memory = { path = "../trellis-store-memory" }
 integrity-verify = { path = "../../../integrity-stack/crates/integrity-verify" }
 trellis-verify-wos = { path = "../trellis-verify-wos" }
+
+[dev-dependencies]
+base64 = "0.22"
+jsonschema = { version = "0.46", default-features = false }
+tempfile = "3"

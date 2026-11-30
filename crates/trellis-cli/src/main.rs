@@ -39,7 +39,7 @@ fn main() {
 }
 
 fn usage_top_level() -> String {
-    "usage: trellis-cli <certificate|append-001|append-002|verify-001|verify-002|verify-export <bundle.zip> [--certificate-authorities <registry.json>]>\n\
+    "usage: trellis-cli <certificate|append-001|append-002|verify-001|verify-002|verify-export <bundle.zip> [--proof-report] [--certificate-authorities <registry.json>] [--signing-evidence <evidence.json>]>\n\
      \n\
      Fixture commands mirror a small smoke subset of the Trellis append corpus.\n\
      `verify-export` verifies a Trellis/WOS export ZIP through trellis-verify-wos.\n\
@@ -109,14 +109,32 @@ fn verify_export_command(args: &[String]) -> Result<(), String> {
         .ok_or_else(|| "usage: trellis-cli verify-export <bundle.zip>".to_string())?;
     let bytes = fs::read(path)
         .map_err(|error| format!("failed to read export bundle `{path}`: {error}"))?;
-    let report = match args.get(3).map(String::as_str) {
-        None => trellis_verify_wos::verify_export_zip(&bytes),
-        Some("--certificate-authorities") if args.len() == 5 => {
-            let registry_bytes = fs::read(&args[4]).map_err(|e| format!("failed to read external certificate authority registry: {e}"))?;
-            let registry = trellis_verify_wos::certificate_authorities_from_json(&registry_bytes)?;
-            trellis_verify_wos::verify_export_zip_with_certificate_authorities(&bytes, &registry)
+    let options = &args[3..];
+    let proof = options.first().is_some_and(|flag| flag == "--proof-report");
+    let options = if proof { &options[1..] } else { options };
+    let (authorities, evidence) = load_proof_inputs(options, proof, VERIFY_EXPORT_USAGE)?;
+    if proof {
+        let report = trellis_verify_wos::verify_export_zip_proof_report_with_signing_evidence(
+            &bytes,
+            authorities.as_ref(),
+            evidence.as_ref(),
+        );
+        let json = serde_json::to_string_pretty(&report).map_err(|error| error.to_string())?;
+        println!("{json}");
+        return if report.is_passing() {
+            Ok(())
+        } else {
+            Err(format!(
+                "proof verification verdict: {:?}",
+                report.overall_verdict
+            ))
+        };
+    }
+    let report = match authorities.as_ref() {
+        Some(registry) => {
+            trellis_verify_wos::verify_export_zip_with_certificate_authorities(&bytes, registry)
         }
-        _ => return Err("usage: trellis-cli verify-export <bundle.zip> [--certificate-authorities <registry.json>]".into()),
+        None => trellis_verify_wos::verify_export_zip(&bytes),
     };
     for certificate in &report.trellis.certificates_of_completion {
         println!(
@@ -153,28 +171,31 @@ fn verify_export_command(args: &[String]) -> Result<(), String> {
 }
 
 fn certificate_command(args: &[String]) -> Result<(), String> {
-    if !matches!(args.len(), 7 | 9)
-        || args[3] != "--certificate-id"
-        || args[5] != "--out"
-        || (args.len() == 9 && args[7] != "--certificate-authorities")
-    {
-        return Err("usage: trellis-cli certificate <bundle.zip> --certificate-id <id> --out <certificate.html> [--certificate-authorities <registry.json>]".into());
-    }
-    let zip = read_bounded(&args[2], 16 * 1024 * 1024)?;
-    let registry = if args.len() == 9 {
-        Some(trellis_verify_wos::certificate_authorities_from_json(
-            &read_bounded(&args[8], 32 * 1024)?,
-        )?)
-    } else {
-        None
+    let [_, _, zip, id_flag, id, out_flag, destination, options @ ..] = args else {
+        return Err(CERTIFICATE_USAGE.into());
     };
-    let certificate =
-        trellis_verify_wos::certificate_html_from_export(&zip, &args[4], registry.as_ref())?;
+    if id_flag != "--certificate-id" || out_flag != "--out" {
+        return Err(CERTIFICATE_USAGE.into());
+    }
+    let zip = read_bounded(zip, 16 * 1024 * 1024)?;
+    let (registry, evidence) = load_proof_inputs(options, true, CERTIFICATE_USAGE)?;
+    let certificate = trellis_verify_wos::certificate_html_from_export_with_evidence(
+        &zip,
+        id,
+        registry.as_ref(),
+        evidence.as_ref(),
+    )?;
+    if !certificate.proof_report.is_passing() {
+        return Err(format!(
+            "certificate proof verification verdict: {:?}",
+            certificate.proof_report.overall_verdict
+        ));
+    }
     use std::io::Write;
     let mut output = fs::OpenOptions::new()
         .write(true)
         .create_new(true)
-        .open(&args[6])
+        .open(destination)
         .map_err(|_| "certificate output must be a new writable file")?;
     output
         .write_all(&certificate.bytes)
@@ -185,6 +206,51 @@ fn certificate_command(args: &[String]) -> Result<(), String> {
         certificate.operator_authority
     );
     Ok(())
+}
+
+const VERIFY_EXPORT_USAGE: &str = "usage: trellis-cli verify-export <bundle.zip> [--proof-report] [--certificate-authorities <registry.json>] [--signing-evidence <evidence.json>]";
+const CERTIFICATE_USAGE: &str = "usage: trellis-cli certificate <bundle.zip> --certificate-id <id> --out <certificate.html> [--certificate-authorities <registry.json>] [--signing-evidence <evidence.json>]";
+
+type ProofInputs = (
+    Option<integrity_verify::trellis::CertificateAuthorityRegistry>,
+    Option<trellis_verify_wos::OfflineSigningEvidence>,
+);
+
+fn load_proof_inputs(
+    args: &[String],
+    allow_signing_evidence: bool,
+    usage: &str,
+) -> Result<ProofInputs, String> {
+    let mut options = args.chunks_exact(2);
+    let mut registry_path = None;
+    let mut evidence_path = None;
+    for pair in &mut options {
+        let path = match pair[0].as_str() {
+            "--certificate-authorities" => &mut registry_path,
+            "--signing-evidence" if allow_signing_evidence => &mut evidence_path,
+            _ => return Err(usage.into()),
+        };
+        if path.replace(pair[1].as_str()).is_some() {
+            return Err(usage.into());
+        }
+    }
+    if !options.remainder().is_empty() {
+        return Err(usage.into());
+    }
+    let registry = registry_path
+        .map(|path| {
+            trellis_verify_wos::certificate_authorities_from_json(&read_bounded(path, 32 * 1024)?)
+        })
+        .transpose()?;
+    let evidence = evidence_path
+        .map(|path| {
+            trellis_verify_wos::signing_evidence_from_json(&read_bounded(
+                path,
+                trellis_verify_wos::MAX_SIGNING_EVIDENCE_BYTES,
+            )?)
+        })
+        .transpose()?;
+    Ok((registry, evidence))
 }
 
 fn read_bounded(path: &str, maximum: usize) -> Result<Vec<u8>, String> {

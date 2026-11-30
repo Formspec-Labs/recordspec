@@ -27,7 +27,7 @@ trellis-py-vectors = "trellis_py.conformance:main"
 where = ["src"]
 
 [tool.setuptools.package-data]
-trellis_py = ["schemas/*.json"]
+trellis_py = ["schemas/*.json", "semantics/*.md"]
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]

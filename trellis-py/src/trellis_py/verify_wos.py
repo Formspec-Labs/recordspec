@@ -10,6 +10,7 @@ from __future__ import annotations
 import hashlib
 import json
 from dataclasses import dataclass, field
+from pathlib import Path
 from typing import Any, Callable, Iterable, Optional
 
 import cbor2
@@ -385,7 +386,7 @@ def _verify(
     except core.VerifyError:
         return WosVerificationReport(trellis)
 
-    findings = _validate_events(events, payload_blobs)
+    findings = _validate_events(events, payload_blobs, verify_pins=False)
     findings.extend(
         _validate_export(
             archive,
@@ -457,13 +458,198 @@ def _domain_export(
 
 
 def _validate_events(
-    events: list[core.ParsedSign1], payload_blobs: dict[bytes, bytes]
+    events: list[core.ParsedSign1], payload_blobs: dict[bytes, bytes], *, verify_pins: bool = True
 ) -> list[WosFinding]:
     findings: list[WosFinding] = []
     findings.extend(_validate_rescission_terminality(events))
     findings.extend(_validate_clock_segments(events, payload_blobs))
     findings.extend(_validate_native_provenance(events, payload_blobs))
+    if verify_pins:
+        findings.extend(_validate_case_pins(_pin_event_rows(events, payload_blobs)))
     return findings
+
+
+def _pin_event_rows(events, payload_blobs):
+    for event in events:
+        if (details := _event_details(event)) is not None:
+            yield (details.event_type, details.canonical_event_hash,
+                   core._readable_payload_bytes(details, payload_blobs))
+
+
+_PIN_PHASES = ("phase-1", "phase-2", "phase-3", "phase-4")
+_PIN_FIELDS = (
+    ("formspec", "definitionVersion"),
+    ("wos", "$wosWorkflowVersion"),
+    ("trellis", "envelopeVersion"),
+    ("trellis", "conformanceClass"),
+)
+_MIGRATION_PIN_CHANGED = "wos.kernel.migration_pin_changed"
+
+
+def _pin_payload(payload: Optional[bytes]) -> Any:
+    if payload is None:
+        return None
+    try:
+        return json.loads(payload.decode("utf-8"))
+    except (UnicodeDecodeError, ValueError):
+        try:
+            reject_duplicate_canonical_map_keys(payload)
+            return cbor2.loads(payload)
+        except (CborStrictError, cbor2.CBORDecodeError, ValueError):
+            return None
+
+
+def _pin_dimensions(value: Any, *, flat: bool = False) -> tuple[str, ...]:
+    keys = [f"{group}.{key}" for group, key in _PIN_FIELDS]
+    if flat and isinstance(value, dict) and value.keys() == set(keys):
+        dimensions = tuple(value[key] for key in keys)
+    elif not flat and isinstance(value, dict) and value.keys() == {
+        "formspec", "wos", "trellis"
+    } and all(
+        isinstance(value[group], dict)
+        and value[group].keys() == {key for name, key in _PIN_FIELDS if name == group}
+        for group in value
+    ):
+        dimensions = tuple(value[group][key] for group, key in _PIN_FIELDS)
+    else:
+        raise ValueError("malformed case pin")
+    if any(not isinstance(item, str) or not item.strip() for item in dimensions):
+        raise ValueError("case pin dimensions must be non-empty strings")
+    if dimensions[2] not in _PIN_PHASES:
+        raise ValueError("trellis.envelopeVersion is outside the supported phase lineage")
+    return dimensions
+
+
+def _validate_case_pins(
+    events: Iterable[tuple[str, bytes, Optional[bytes]]],
+) -> list[WosFinding]:
+    return _inspect_case_pins(events)[2]
+
+
+def _inspect_case_pins(events, pin_enabled=False):
+    findings = []
+    first_hash = None
+    active = None
+    open_pin = None
+    migrations = []
+    unpinned_case_created = []
+    for index, (event_type, event_hash, payload) in enumerate(events):
+        if index == 0:
+            first_hash = event_hash
+        record = _pin_payload(payload)
+        data = record.get("data") if isinstance(record, dict) else None
+        inline = isinstance(record, dict) and "pin" in record
+        nested = isinstance(data, dict) and "pin" in data
+        if event_type == _MIGRATION_PIN_CHANGED:
+            pin_enabled = True
+            if index == 0:
+                findings.append(_failure("pin_missing", event_hash, "first anchored case event requires a case pin"))
+                continue
+            try:
+                if active is None:
+                    raise ValueError("MigrationPinChanged requires a valid active case pin")
+                if not isinstance(data, dict):
+                    raise ValueError("payload is not a valid MigrationPinChanged record")
+                if inline:
+                    raise ValueError("a WOS provenance pin must be carried in data.pin")
+                if nested and _pin_dimensions(data["pin"]) != active:
+                    raise ValueError("migration event pin differs from active case pin")
+                authority = data.get("authorityBasis")
+                if (
+                    not isinstance(authority, dict)
+                    or authority.keys() != {"kind", "value"}
+                    or authority["kind"] not in ("uri", "actorPolicyRef")
+                    or any(not isinstance(item, str) or not item.strip() for item in (
+                        data.get("authorizingActorId"), authority["value"], data.get("migrationRationale")
+                    ))
+                ):
+                    raise ValueError("MigrationPinChanged requires actor, authority basis, and rationale")
+                if _pin_dimensions(data.get("priorPinSet"), flat=True) != active:
+                    raise ValueError("MigrationPinChanged priorPinSet does not match active case pin")
+                next_pin = _pin_dimensions(data.get("newPinSet"), flat=True)
+                if _PIN_PHASES.index(next_pin[2]) < _PIN_PHASES.index(active[2]):
+                    raise ValueError("MigrationPinChanged cannot move to an earlier Trellis envelope phase")
+                migrations.append((event_hash, next_pin))
+                active = next_pin
+            except ValueError as error:
+                findings.append(_failure("pin_transition_invalid", event_hash, str(error)))
+            continue
+
+        if inline or nested:
+            pin_enabled = True
+            try:
+                if inline and (event_type.startswith("wos.") or "data" in record):
+                    raise ValueError("a WOS provenance pin must be carried in data.pin")
+                pin = _pin_dimensions(record["pin"] if inline else data["pin"])
+                if index == 0:
+                    open_pin = active = pin
+                elif active is not None and active != pin:
+                    findings.append(_failure("pin_mutation_rejected", event_hash, "event pin differs from active case pin"))
+            except ValueError as error:
+                findings.append(_failure("pin_invalid", event_hash, str(error)))
+        elif event_type == WOS_CASE_CREATED_EVENT_TYPE:
+            unpinned_case_created.append(event_hash)
+
+    if pin_enabled:
+        findings.extend(
+            _failure("pin_missing", event_hash, "case_created requires a readable case pin")
+            for event_hash in unpinned_case_created
+        )
+        if open_pin is None and all(finding.event_hash != first_hash for finding in findings):
+            findings.insert(0, _failure("pin_missing", first_hash, "first anchored case event requires a case pin"))
+    return open_pin, migrations, findings
+
+
+_SEMANTICS_DIR = Path(__file__).with_name("semantics")
+
+
+def _pin_object(dimensions):
+    pin = {}
+    for (group, key), value in zip(_PIN_FIELDS, dimensions):
+        pin.setdefault(group, {})[key] = value
+    return pin
+
+
+def _pin_export_material(open_pin, migrations):
+    semantics = {}
+    for definition, wos, phase, _ in (open_pin, *(pin for _, pin in migrations)):
+        if wos not in ("1.0", "1.0.0") or phase != "phase-1":
+            raise ValueError(f"no offline verification library for WOS {wos} and Trellis {phase}")
+        for spec, version, library in (
+            ("formspec", definition, "formspec-response-1.md"),
+            ("wos", wos, "wos-workflow-1.md"),
+            ("trellis", phase, "trellis-phase-1.md"),
+        ):
+            safe = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789._-"
+            encoded = "".join(chr(byte) if byte in safe else f"%{byte:02X}"
+                              for byte in version.encode("utf-8"))
+            path = f"semantics/{spec}@{encoded}/replay.md"
+            if path not in semantics:
+                semantics[path] = (_SEMANTICS_DIR / library).read_bytes()
+    return {
+        "open_pin": _pin_object(open_pin),
+        "migrations": [[event_hash, _pin_object(pin)] for event_hash, pin in migrations],
+        "semantics": {path: core._sha256(blob) for path, blob in semantics.items()},
+    }, semantics
+
+
+def _validate_pin_export(archive, manifest, events):
+    extensions = core._map_lookup_optional_extensions(manifest) or {}
+    declared = core.CASE_PINS_EXPORT_EXTENSION in extensions
+    open_pin, migrations, findings = _inspect_case_pins(events, pin_enabled=declared)
+    if findings or open_pin is None:
+        return findings
+    try:
+        expected, semantics = _pin_export_material(open_pin, migrations)
+    except ValueError as error:
+        return [_failure("pin_semantics_unsupported", None, str(error))]
+    if not declared:
+        return [_failure("pin_mirror_missing", None, "governed export requires a signed case pin mirror")]
+    if extensions[core.CASE_PINS_EXPORT_EXTENSION] != expected:
+        return [_failure("pin_mirror_mismatch", None, "signed case pins or semantics digests differ from ledger-derived values")]
+    if any(archive.get(path) != blob for path, blob in semantics.items()):
+        return [_failure("pin_semantics_member_mismatch", None, "inline historical semantics differ from the embedded library")]
+    return []
 
 
 def _validate_native_provenance(
@@ -583,6 +769,7 @@ def _validate_export(
     # render-drift is advisory.
     findings.extend(_validate_signed_acts_manifest_extension(archive, events, manifest_map))
     findings.extend(_validate_policy_closure(archive, events, manifest_map))
+    findings.extend(_validate_pin_export(archive, manifest_map, _pin_event_rows(events, payload_blobs)))
     return findings
 
 
