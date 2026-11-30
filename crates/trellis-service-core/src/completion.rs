@@ -241,7 +241,7 @@ pub async fn seal_completion(
     {
         return Err(StackError::conflict("completion snapshot head changed"));
     }
-    let signers = signing_summary(state, &prefix, request, &selected)?;
+
     let key = artifact_key(scope, &request.certificate_id);
     let (stored, checkpoint) = if let Some(event) = retained {
         let html = certificate_html(event)?;
@@ -258,10 +258,26 @@ pub async fn seal_completion(
             .cloned()
             .ok_or_else(invalid)?;
         verify_attestations(request, &selected, &attestations)?;
+        // Old seals predate profile extensions. Recompute their original evidence format on replay.
+        let (signers, profile_extensions) =
+            if map_lookup_optional_value(certificate, "extensions").is_some() {
+                let facts = state
+                    .export_profile
+                    .certificate_signing_facts(&prefix, &request.signing_events)?;
+                (facts.signers, facts.extensions)
+            } else {
+                (
+                    state
+                        .export_profile
+                        .signing_facts(&prefix, &request.signing_events)?,
+                    None,
+                )
+            };
         if certificate_payload(
             request,
             &selected,
-            signers.clone(),
+            signing_summary(signers, &selected)?,
+            profile_extensions,
             &key,
             &html,
             attestations,
@@ -285,6 +301,11 @@ pub async fn seal_completion(
         (event.clone(), checkpoint)
     } else {
         refuse_certificate_collision(&events, &request.certificate_id)?;
+        let facts = state
+            .export_profile
+            .certificate_signing_facts(&prefix, &request.signing_events)?;
+        let signers = signing_summary(facts.signers, &selected)?;
+        let profile_extensions = facts.extensions;
         let html = render(request, &selected, &signers)?;
         let mut attestations = Vec::new();
         for authority in &selected.required_attestors {
@@ -318,7 +339,15 @@ pub async fn seal_completion(
         let extensions = crate::text_map(vec![
             (
                 COMPLETION_EVENT,
-                certificate_payload(request, &selected, signers, &key, &html, attestations)?,
+                certificate_payload(
+                    request,
+                    &selected,
+                    signers,
+                    profile_extensions,
+                    &key,
+                    &html,
+                    attestations,
+                )?,
             ),
             (BINDING, binding(&key, &html)?),
         ])?;
@@ -508,14 +537,9 @@ fn artifact_key(scope: &str, id: &str) -> String {
 }
 
 fn signing_summary(
-    state: &crate::TrellisServerState,
-    prefix: &[StoredEvent],
-    request: &CompletionRequest,
+    facts: Vec<trellis_server_ports::SigningFact>,
     selected: &SelectedCompletion,
 ) -> Result<Value, StackError> {
-    let facts = state
-        .export_profile
-        .signing_facts(prefix, &request.signing_events)?;
     let mut rows = Vec::new();
     for (fact, label) in facts.into_iter().zip(&selected.signer_labels) {
         if (
@@ -557,11 +581,12 @@ fn certificate_payload(
     request: &CompletionRequest,
     selected: &SelectedCompletion,
     summary: Value,
+    profile_extensions: Option<Value>,
     key: &str,
     html: &[u8],
     attestations: Value,
 ) -> Result<Value, StackError> {
-    crate::text_map(vec![
+    let mut fields = vec![
         (
             "certificate_id",
             Value::Text(request.certificate_id.clone()),
@@ -603,7 +628,11 @@ fn certificate_payload(
                 ),
             ])?,
         ),
-    ])
+    ];
+    if let Some(extensions) = profile_extensions {
+        fields.push(("extensions", extensions));
+    }
+    crate::text_map(fields)
 }
 fn binding(key: &str, html: &[u8]) -> Result<Value, StackError> {
     crate::text_map(vec![

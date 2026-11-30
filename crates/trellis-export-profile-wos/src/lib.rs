@@ -21,7 +21,9 @@ use integrity_cbor::sha256_bytes;
 use stack_common_error::StackError;
 use trellis_export_writer::{ExportEvidenceMember, TrellisTimestamp};
 use trellis_server_ports::event_codec::{cbor_bad_request, event_summary, event_timestamp};
-use trellis_server_ports::{ExportProfile, ExportProfileMembers, SigningFact};
+use trellis_server_ports::{
+    CertificateSigningFacts, ExportProfile, ExportProfileMembers, SigningFact,
+};
 use trellis_types::StoredEvent;
 use wos_events::ProvenanceKind;
 
@@ -77,7 +79,15 @@ impl ExportProfile for WosExportProfile {
         events: &[StoredEvent],
         selected: &[[u8; 32]],
     ) -> Result<Vec<SigningFact>, StackError> {
-        completion_signing_facts(events, selected)
+        Ok(completion_signing_facts(events, selected, false)?.signers)
+    }
+
+    fn certificate_signing_facts(
+        &self,
+        events: &[StoredEvent],
+        selected: &[[u8; 32]],
+    ) -> Result<CertificateSigningFacts, StackError> {
+        completion_signing_facts(events, selected, true)
     }
 }
 
@@ -185,14 +195,21 @@ const POLICY_VALID_FROM: &str = "2026-05-16T00:00:00Z";
 fn completion_signing_facts(
     events: &[trellis_types::StoredEvent],
     selected: &[[u8; 32]],
-) -> Result<Vec<SigningFact>, StackError> {
-    use integrity_cbor::{decode_cbor_value, map_lookup_bytes, map_lookup_map, map_lookup_text};
+    with_extensions: bool,
+) -> Result<CertificateSigningFacts, StackError> {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    use integrity_cbor::{
+        Value, decode_cbor_value, map_lookup_bytes, map_lookup_map, map_lookup_optional_value,
+        map_lookup_text,
+    };
     use integrity_verify::trellis::certificate_proof::ResponseProofResolver;
+    use trellis_server_ports::event_codec::text_map;
     let invalid = || StackError::conflict("completion signing evidence unreadable or unqualified");
     let first = events.first().ok_or_else(invalid)?;
     signature_evidence_members(first.scope(), &events.iter().collect::<Vec<_>>())?;
     let resolver = trellis_verify_wos::WosFormspecResolver::new();
-    selected
+    let mut evidence = Vec::new();
+    let signers = selected
         .iter()
         .map(|hash| {
             let event = events
@@ -209,6 +226,24 @@ fn completion_signing_facts(
                 return Err(invalid());
             }
             let payload = map_lookup_bytes(reference, "ciphertext").map_err(cbor_bad_request)?;
+            if with_extensions {
+                let record = decode_cbor_value(&payload).map_err(cbor_bad_request)?;
+                let data = map_lookup_map(record.as_map().ok_or_else(invalid)?, "data")
+                    .map_err(cbor_bad_request)?;
+                if let Some(value) = map_lookup_optional_value(data, "verificationReceipt") {
+                    let encoded = value.as_text().ok_or_else(invalid)?;
+                    let receipt = STANDARD.decode(encoded).map_err(|_| invalid())?;
+                    integrity_cose::decode_cose_sign1_with_method_uri(
+                        &receipt,
+                        "urn:formspec:receipt-method:",
+                    )
+                    .map_err(|_| invalid())?;
+                    evidence.push(text_map(vec![
+                        ("signing_event_hash", Value::Bytes(hash.to_vec())),
+                        ("verification_receipt", Value::Bytes(receipt)),
+                    ])?);
+                }
+            }
             Ok(SigningFact {
                 principal: resolver
                     .resolve_principal_ref(&payload)
@@ -222,7 +257,19 @@ fn completion_signing_facts(
                 authored_at: event_timestamp(event)?,
             })
         })
-        .collect()
+        .collect::<Result<Vec<_>, StackError>>()?;
+    let extensions = if evidence.is_empty() {
+        None
+    } else {
+        Some(text_map(vec![(
+            "wos.certificate-signing-evidence.v1",
+            Value::Array(evidence),
+        )])?)
+    };
+    Ok(CertificateSigningFacts {
+        signers,
+        extensions,
+    })
 }
 const POLICY_VERSION: &str = "2026-05-16";
 const FORMSPEC_RESPONSE_SCHEMA: &[u8] =

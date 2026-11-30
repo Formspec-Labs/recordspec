@@ -30,7 +30,7 @@ pub use attachment::{
 };
 pub mod event_codec;
 mod export_profile;
-pub use export_profile::{ExportProfile, ExportProfileMembers, SigningFact};
+pub use export_profile::{CertificateSigningFacts, ExportProfile, ExportProfileMembers, SigningFact};
 mod native_closeout;
 pub use native_closeout::{CloseoutRule, CloseoutSource, NativeCloseout};
 mod ledger;

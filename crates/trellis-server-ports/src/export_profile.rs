@@ -29,6 +29,12 @@ pub struct SigningFact {
     pub authored_at: TrellisTimestamp,
 }
 
+/// Selected signing facts and optional chain-derived certificate extensions.
+pub struct CertificateSigningFacts {
+    pub signers: Vec<SigningFact>,
+    pub extensions: Option<integrity_cbor::Value>,
+}
+
 /// Domain export profile: member derivation, the append-time fold and signing facts.
 pub trait ExportProfile: Send + Sync {
     /// Folds one appended event into the profile's running state for its scope.
@@ -95,4 +101,20 @@ pub trait ExportProfile: Send + Sync {
         events: &[StoredEvent],
         selected: &[[u8; 32]],
     ) -> Result<Vec<SigningFact>, StackError>;
+
+    /// Derives certificate contents from the same selected events as the signing facts.
+    ///
+    /// # Errors
+    /// Refuses unreadable or unqualified evidence. Profiles without certificate
+    /// extensions retain the original certificate format.
+    fn certificate_signing_facts(
+        &self,
+        events: &[StoredEvent],
+        selected: &[[u8; 32]],
+    ) -> Result<CertificateSigningFacts, StackError> {
+        Ok(CertificateSigningFacts {
+            signers: self.signing_facts(events, selected)?,
+            extensions: None,
+        })
+    }
 }

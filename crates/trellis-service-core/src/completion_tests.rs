@@ -390,6 +390,142 @@ async fn completion_manual_exports_exact_html_and_retries_without_signing() {
 }
 
 #[tokio::test]
+async fn completion_carries_the_signed_receipt_from_the_selected_affirmation() {
+    use base64::{Engine as _, engine::general_purpose::STANDARD};
+    let (state, headers, tenant, mut request) = fixture().await;
+    let source = include_bytes!("../../../fixtures/proof-report/signed-certificate.zip");
+    let entries = integrity_bundle::read_stored_zip(source).unwrap();
+    let events = entries
+        .iter()
+        .find(|entry| entry.path().ends_with("/010-events.cbor"))
+        .unwrap();
+    let envelopes = integrity_cose::decode_cose_sign1_array(events.bytes()).unwrap();
+    let event = integrity_cbor::decode_cbor_value(envelopes[0].payload().unwrap()).unwrap();
+    let reference = integrity_cbor::map_lookup_map(event.as_map().unwrap(), "payload_ref").unwrap();
+    let original = integrity_cbor::map_lookup_bytes(reference, "ciphertext").unwrap();
+    let record = integrity_cbor::dcbor_bytes_to_json(&original).unwrap();
+    let act_id = record["data"]["signingActId"].as_str().unwrap().to_owned();
+    let receipt = STANDARD
+        .decode(record["data"]["verificationReceipt"].as_str().unwrap())
+        .unwrap();
+    let outcome = state
+        .append_coordinator()
+        .append(crate::append::AppendCommand {
+            scope: crate::test_support::ledger("case_certificate_receipt"),
+            event_type: "wos.kernel.signature_affirmation".into(),
+            idempotency_key: "completion-source-with-receipt".into(),
+            expected_tree_size: None,
+            payload: record,
+            client_attestation: None,
+        })
+        .await
+        .unwrap();
+    let hash = *outcome.stored.canonical_event_hash().unwrap();
+    request.expected_head = hash;
+    request.signing_events = vec![hash];
+    request.selection = selection_for(&request.signing_events, &outcome.stored);
+    let signer = Signer {
+        calls: AtomicUsize::new(0),
+        corrupt: false,
+    };
+    let sealed = crate::test_support::seal(
+        &state,
+        &headers,
+        &tenant,
+        "case_certificate_receipt",
+        &request,
+        &signer,
+    )
+    .await
+    .unwrap();
+    let replay = crate::test_support::seal(
+        &state,
+        &headers,
+        &tenant,
+        "case_certificate_receipt",
+        &request,
+        &signer,
+    )
+    .await
+    .unwrap();
+    assert_eq!(sealed, replay);
+    assert_eq!(signer.calls.load(Ordering::SeqCst), 1);
+    let head = state
+        .repository
+        .head_checkpoint(b"case_certificate_receipt")
+        .await
+        .unwrap()
+        .unwrap();
+    let zip = crate::test_support::assemble(&state, b"case_certificate_receipt", &head)
+        .await
+        .unwrap();
+    use integrity_verify::trellis::{
+        CertificateAuthorityRegistry, TrellisTimestamp, TrustedCertificateAuthority,
+    };
+    let authorities = CertificateAuthorityRegistry::from([(
+        "urn:test:operator".into(),
+        TrustedCertificateAuthority {
+            public_key: fixture_key(-2),
+            authority_class: "new".into(),
+            allowed_purpose: COMPLETION_EVENT.into(),
+            valid_from: TrellisTimestamp {
+                seconds: 0,
+                nanos: 0,
+            },
+            valid_until: TrellisTimestamp {
+                seconds: 1_900_000_000,
+                nanos: 0,
+            },
+        },
+    )]);
+    let mut evidence = trellis_verify_wos::signing_evidence_from_json(include_bytes!(
+        "../../../fixtures/proof-report/signing-evidence.json"
+    ))
+    .unwrap();
+    evidence.signing_acts.retain(|act| act.act_id == act_id);
+    evidence
+        .custody_receipts
+        .retain(|receipt| receipt.act_id == act_id);
+    let proof = trellis_verify_wos::verify_export_zip_proof_report_with_signing_evidence(
+        &zip,
+        Some(&authorities),
+        Some(&evidence),
+    );
+    assert!(proof.is_passing(), "{proof:?}");
+    assert_eq!(
+        (
+            proof.summary.valid_signing_acts,
+            proof.summary.valid_receipts
+        ),
+        (1, 1)
+    );
+    let entries = integrity_bundle::read_stored_zip(&zip).unwrap();
+    let events = entries
+        .iter()
+        .find(|entry| entry.path().ends_with("/010-events.cbor"))
+        .unwrap();
+    let signed = integrity_cose::decode_cose_sign1_array(events.bytes()).unwrap();
+    let cert =
+        integrity_cbor::decode_cbor_value(signed.last().unwrap().payload().unwrap()).unwrap();
+    let extensions = integrity_cbor::map_lookup_map(cert.as_map().unwrap(), "extensions").unwrap();
+    let payload = integrity_cbor::map_lookup_map(extensions, COMPLETION_EVENT).unwrap();
+    let extensions = integrity_cbor::map_lookup_map(payload, "extensions")
+        .expect("certificate must retain signed receipt evidence");
+    let rows = integrity_cbor::map_lookup_array(extensions, "wos.certificate-signing-evidence.v1")
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    let row = rows[0].as_map().unwrap();
+    assert_eq!(
+        integrity_cbor::map_lookup_bytes(row, "signing_event_hash").unwrap(),
+        hash
+    );
+    assert_eq!(
+        integrity_cbor::map_lookup_bytes(row, "verification_receipt").unwrap(),
+        receipt
+    );
+}
+
+#[tokio::test]
 async fn completion_binds_two_distinct_signed_responses_in_one_certificate() {
     let (state, headers, tenant, mut request) = fixture().await;
     let mut body: SubstrateAppendBody = serde_json::from_slice(&signature_affirmation_append_body(

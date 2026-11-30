@@ -6,6 +6,8 @@ description = "WOS/Formspec signature export profile for the Trellis server"
 license.workspace = true
 
 [dependencies]
+base64 = "0.22"
+integrity-cose = { path = "../../../integrity-stack/crates/integrity-cose" }
 hex = "0.4"
 integrity-cbor = { path = "../../../integrity-stack/crates/integrity-cbor" }
 integrity-verify = { path = "../../../integrity-stack/crates/integrity-verify" }
