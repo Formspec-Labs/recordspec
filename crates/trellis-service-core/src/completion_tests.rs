@@ -1458,3 +1458,53 @@ async fn t1_specialized_appends_refuse_both_authority_ledgers() {
         assert!(String::from_utf8_lossy(&bytes).contains("event type is not allowed on this ledger"));
     }
 }
+
+#[tokio::test]
+async fn malformed_receipts_refuse_a_new_certificate_before_operator_signing() {
+    let (state, headers, tenant, mut request) = fixture().await;
+    let baseline: SubstrateAppendBody = serde_json::from_slice(&signature_affirmation_append_body(
+        "malformed-certificate-receipt",
+    ))
+    .unwrap();
+    for (case, value) in [
+        ("case_nonbase64", "invalid!".to_owned()),
+        ("case_nonreceipt", "aGVsbG8=".to_owned()),
+    ] {
+        let mut payload = baseline.payload.clone();
+        payload["data"]["verificationReceipt"] = value.into();
+        let outcome = state
+            .append_coordinator()
+            .append(crate::append::AppendCommand {
+                scope: crate::test_support::ledger(case),
+                event_type: baseline.event_type.clone(),
+                idempotency_key: "signing-receipt".into(),
+                expected_tree_size: None,
+                payload,
+                client_attestation: None,
+            })
+            .await
+            .unwrap();
+        let hash = *outcome.stored.canonical_event_hash().unwrap();
+        request.signing_events = vec![hash];
+        request.selection = selection_for(&request.signing_events, &outcome.stored);
+        request.expected_head = hash;
+        let signer = Signer {
+            calls: AtomicUsize::new(0),
+            corrupt: false,
+        };
+        let err = crate::test_support::seal(&state, &headers, &tenant, case, &request, &signer)
+            .await
+            .unwrap_err();
+        assert_eq!(err.status(), StatusCode::CONFLICT);
+        assert_eq!(signer.calls.load(Ordering::SeqCst), 0);
+        assert_eq!(
+            state
+                .repository
+                .list_scope(case.as_bytes())
+                .await
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+}
