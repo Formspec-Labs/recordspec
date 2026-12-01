@@ -3,6 +3,7 @@ from pathlib import Path
 import cbor2
 import pytest
 
+from trellis_py.native_provenance import EVENT_TYPE
 from trellis_py.verify_wos import _validate_case_pins, verify_export_zip
 
 
@@ -28,6 +29,39 @@ def test_shared_case_pin_vectors(name, expected):
     findings = _validate_case_pins(events)
     assert all(finding.severity == "failure" for finding in findings)
     assert [(finding.kind, finding.event_hash[0]) for finding in findings] == expected
+
+
+def test_case_pins_read_only_admitted_generic_opening_records():
+    pin = {
+        "formspec": {"definitionVersion": "1.0.0"},
+        "wos": {"$wosWorkflowVersion": "1.0.0"},
+        "trellis": {"envelopeVersion": "phase-1", "conformanceClass": "complete"},
+    }
+    record = {
+        "id": "acme_prov_01m53cmbc2e1grcyzxcehx4232",
+        "recordKind": "onEntry",
+        "timestamp": "2026-10-13T00:00:00Z",
+        "auditLayer": "facts",
+        "definitionVersion": "1.0.0",
+        "data": {"pin": pin},
+    }
+    case_created = ("wos.kernel.case_created", bytes([2]) * 32, cbor2.dumps({"data": {"pin": pin}}))
+
+    def findings(opening):
+        events = [(EVENT_TYPE, bytes([1]) * 32, cbor2.dumps(opening)), case_created]
+        return [(item.kind, item.event_hash[0]) for item in _validate_case_pins(events)]
+
+    assert findings({"record": record}) == []
+    changed_pin = {**pin, "formspec": {"definitionVersion": "2.0.0"}}
+    assert findings({"record": {**record, "data": {"pin": changed_pin}}}) == [
+        ("pin_mutation_rejected", 2)
+    ]
+    for refused in (
+        {"record": {**record, "id": "unregistered"}},
+        {"record": {**record, "recordKind": "caseCreated"}},
+        {"data": {"pin": pin}},
+    ):
+        assert findings(refused) == [("pin_missing", 1)]
 
 
 @pytest.mark.parametrize(

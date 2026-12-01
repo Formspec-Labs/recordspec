@@ -12,6 +12,7 @@ use integrity_verify::trellis::{DomainEvent, DomainExport, DomainFinding, Severi
 use trellis_types::{
     CASE_PINS_EXPORT_EXTENSION, CaseOpenPin, CasePinExport, MigrationPinChangedPayload,
 };
+use wos_events::{NativeProvenanceEvent, WOS_NATIVE_PROVENANCE_EVENT_LITERAL};
 
 pub const PIN_MISSING: &str = "pin_missing";
 pub const PIN_MUTATION_REJECTED: &str = "pin_mutation_rejected";
@@ -24,6 +25,16 @@ fn authored_payload(payload: &[u8]) -> Option<Value> {
         .ok()
         .and_then(|value| Value::serialized(&value).ok())
         .or_else(|| decode_cbor_value(payload).ok())
+}
+
+fn event_pin_payload(event: &DomainEvent) -> Option<Value> {
+    let payload = event.payload.as_deref()?;
+    if event.event_type == WOS_NATIVE_PROVENANCE_EVENT_LITERAL {
+        // Only the owning schema may make a wrapped record count as evidence.
+        let native = NativeProvenanceEvent::from_dcbor_slice(payload).ok()?;
+        return Value::serialized(native.record()).ok();
+    }
+    authored_payload(payload)
 }
 
 fn authored_field<'a>(record: &'a Value, key: &str) -> Option<&'a Value> {
@@ -122,7 +133,7 @@ fn inspect_case_pins(
                 detail,
             ));
         };
-        let payload = event.payload.as_deref().and_then(authored_payload);
+        let payload = event_pin_payload(event);
         let case_created = event.event_type == crate::event_types::wos_case_created_event_type();
         if event.event_type == WOS_MIGRATION_PIN_CHANGED_EVENT_TYPE {
             pin_enabled = true;
@@ -323,6 +334,8 @@ pub(crate) fn validate_pin_export(export: &DomainExport<'_>) -> Option<DomainFin
 mod tests {
     use super::*;
     use integrity_verify::trellis::TrellisTimestamp;
+    use stack_common_typeid::testing::fixture_minter;
+    use wos_events::{ProvenanceKind, ProvenanceRecord};
 
     fn make_event(event_type: &str, payload: serde_json::Value, hash_byte: u8) -> DomainEvent {
         DomainEvent {
@@ -338,6 +351,42 @@ mod tests {
 
     fn sample_pin(def_ver: &str) -> CaseOpenPin {
         CaseOpenPin::new(def_ver, "1.0.0", "phase-1", "complete")
+    }
+
+    #[test]
+    fn authored_generic_opening_pin_is_admitted_only_in_the_native_wrapper() {
+        let pin = sample_pin("1.0.0");
+        let mut record = ProvenanceRecord::blank(&fixture_minter(), ProvenanceKind::OnEntry);
+        record.timestamp = "2026-10-13T00:00:00Z".into();
+        record.audit_layer = Some("facts".into());
+        record.definition_version = Some("1.0.0".into());
+        record.data = Some(serde_json::json!({"pin": pin}));
+        let wrapper = NativeProvenanceEvent::from_record(&record).unwrap().payload().clone();
+        let mut opened = make_event(WOS_NATIVE_PROVENANCE_EVENT_LITERAL, serde_json::Value::Null, 1);
+        opened.payload = Some(encode_canonical_cbor_value(&Value::serialized(&wrapper).unwrap()).unwrap());
+        let case_created = make_event(
+            crate::event_types::wos_case_created_event_type(),
+            serde_json::json!({"data": {"pin": pin}}),
+            2,
+        );
+        let mut events = [opened, case_created];
+        assert_eq!(derive_case_pin_export(&events).unwrap().unwrap().open_pin, pin);
+        assert!(validate_pin_semantics(&events).is_empty());
+
+        let mut altered = wrapper.clone();
+        altered["record"]["data"]["pin"] = serde_json::to_value(sample_pin("2.0.0")).unwrap();
+        events[0].payload = Some(encode_canonical_cbor_value(&Value::serialized(&altered).unwrap()).unwrap());
+        assert_eq!(derive_case_pin_export(&events).unwrap_err().kind, PIN_MUTATION_REJECTED);
+
+        let mut malformed = wrapper;
+        malformed["record"]["id"] = serde_json::json!("unregistered");
+        events[0].payload = Some(encode_canonical_cbor_value(&Value::serialized(&malformed).unwrap()).unwrap());
+        assert_eq!(derive_case_pin_export(&events).unwrap_err().kind, PIN_MISSING);
+
+        events[0].payload = Some(encode_canonical_cbor_value(
+            &Value::serialized(&serde_json::json!({"data": {"pin": pin}})).unwrap(),
+        ).unwrap());
+        assert_eq!(derive_case_pin_export(&events).unwrap_err().kind, PIN_MISSING);
     }
 
     fn migration(prior: &CaseOpenPin, new: &CaseOpenPin) -> serde_json::Value {

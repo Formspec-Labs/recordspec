@@ -499,6 +499,18 @@ def _pin_payload(payload: Optional[bytes]) -> Any:
             return None
 
 
+def _event_pin_payload(event_type: str, payload: Optional[bytes]) -> Any:
+    if event_type != native_provenance.EVENT_TYPE:
+        return _pin_payload(payload)
+    if payload is None:
+        return None
+    try:
+        return native_provenance.parse_native_record(payload)
+    except core.VerifyError:
+        # Native provenance validation reports the malformed wrapper separately.
+        return None
+
+
 def _pin_dimensions(value: Any, *, flat: bool = False) -> tuple[str, ...]:
     keys = [f"{group}.{key}" for group, key in _PIN_FIELDS]
     if flat and isinstance(value, dict) and value.keys() == set(keys):
@@ -536,7 +548,7 @@ def _inspect_case_pins(events, pin_enabled=False):
     for index, (event_type, event_hash, payload) in enumerate(events):
         if index == 0:
             first_hash = event_hash
-        record = _pin_payload(payload)
+        record = _event_pin_payload(event_type, payload)
         data = record.get("data") if isinstance(record, dict) else None
         inline = isinstance(record, dict) and "pin" in record
         nested = isinstance(data, dict) and "pin" in data
